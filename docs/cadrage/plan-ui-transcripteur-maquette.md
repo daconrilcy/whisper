@@ -6,7 +6,7 @@ Décision : plan livré avec réserves après deux cycles de revue/correction ; 
 
 ## 1. Autorité, base et limite
 
-- Auteur : session Codex principale. Version 4, 23 novembre 2026 (ajout de trois chemins nécessaires, autorisé explicitement par l’utilisateur après le préflight ; réserves de la seconde revue conservées).
+- Auteur : session Codex principale. Version 5, 23 novembre 2026 (ajout de `queue_store/intents.rs`, autorisé explicitement par l’utilisateur après constat de taille ; réserves de la seconde revue conservées).
 - Parent : [design-ui-transcripteur-maquette.md](design-ui-transcripteur-maquette.md), DESIGN v2 proposé ; exigences REQ-01–12, critères AC-01–11, décision technique Q-01.
 - Brief source : [brief-ui-transcripteur-maquette.md](brief-ui-transcripteur-maquette.md).
 - Base inspectée : commit `540aebf77b1c0c0f423c08285c09816dea7176a2`, branche `codex/ui-transcriber-mockup`. Vérifier à nouveau avant exécution. Le changement préexistant à `AGENTS.md` n’est pas dans le périmètre.
@@ -21,7 +21,7 @@ Chemins relatifs à `crates/` sauf mention. Ces chemins sont les propriétaires 
 | D-UI | `whisper-desktop/src/ui/model/view.rs`, `view/active_job.rs`, `view/unified.rs`, `view/actions.rs`, `view/settings.rs`, `view/microphone.rs`, `view/capture.rs`, `view/queue.rs`, `view/history.rs`, `view/dialogs.rs`, `view/notices.rs` | Composition repos/actif/finalisation, parcours et présentation |
 | D-controller | `whisper-desktop/src/ui/model/controller/actions.rs`, `controller/observability.rs`, `ui/model.rs`, `ui/model/preferences.rs`, `root.rs` | Intention, admission et injection d’effets |
 | D-domain | `whisper-core/src/application/contracts.rs`, `domain.rs`, `ports.rs`, `path_settings.rs`, `application/runtime/queue.rs`, `runtime/import.rs`, `runtime/events.rs`, `runtime/poll.rs`, `runtime/closing.rs`, tests core correspondants | Intention durable, sélection/séquencement, événements terminaux, fermeture, préférences de chemins |
-| D-adapter | `whisper-adapters/src/queue_store.rs`, `recovery.rs`, `worker_ipc/runtime/queue.rs`, `worker_ipc/runtime/import.rs`, `worker_ipc/runtime/effects.rs`, `worker_ipc/runtime/duplicates.rs`, `path_settings.rs`, nouveau `open_folder.rs`, tests adapters correspondants | Journal compatible, exécution, récupération, réglages et effet Windows |
+| D-adapter | `whisper-adapters/src/queue_store.rs`, nouveau `whisper-adapters/src/queue_store/intents.rs`, `recovery.rs`, `worker_ipc/runtime/queue.rs`, `worker_ipc/runtime/import.rs`, `worker_ipc/runtime/effects.rs`, `worker_ipc/runtime/duplicates.rs`, `path_settings.rs`, nouveau `open_folder.rs`, tests adapters correspondants | Journal compatible, exécution, récupération, réglages et effet Windows |
 | D-CI | `ci/guard-level1.ps1` | Enregistrer le lot dédié dans la politique `-p` sans modifier les profils existants, après accord précis sur ce changement de gate |
 | D-tests | `whisper-desktop/src/ui/tests.rs`, `ui/tests/`, `whisper-desktop/src/root/model_catalog/tests.rs`, tests `whisper-core` et `whisper-adapters` des propriétaires modifiés | Tests d’interaction, migration du journal et transitions persistées |
 
