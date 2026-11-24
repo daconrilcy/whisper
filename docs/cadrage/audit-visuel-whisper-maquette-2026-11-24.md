@@ -11,6 +11,41 @@ Décision : traiter les écarts de composition et de style ci-dessous lors d’u
 - Bords, tailles et emplacements relevés sur les images à quelques pixels près. Les rapports largeur/largeur comparent les proportions malgré les résolutions différentes. Les couleurs hexadécimales sont des **pixels échantillonnés**, pas des valeurs globales pour les fonds dégradés ni des mesures de contraste WCAG. La hauteur visible des glyphes est un repère visuel : famille, corps, graisse exacte et équivalence en unités logiques ne se déduisent pas d’un PNG.
 - Références produit : [brief](brief-ui-transcripteur-maquette.md) et [design](design-ui-transcripteur-maquette.md), notamment UI-01/02/04/05/07, SPE-01/02, VIS-01, ACC-01 et REQ-12. La maquette donne une direction visuelle ; les décisions du brief régissent les parcours et les données.
 
+## Maquette HD — Référence visuelle actualisée
+
+Le fichier fourni ensuite, **`maquette_whisper_accueil_dark.png`**, mesure **1980 × 1114 px**. Il devient la référence visuelle pour les prochaines comparaisons. Les tableaux historiques ci-dessous restent rattachés à la maquette initiale de 1536 × 864 px et à la même capture de Whisper. La nouvelle pièce jointe définit une apparence ; les textes et contrôles représentés conservent le statut fixé par le brief.
+
+Les dimensions HD ci-dessous sont mesurées approximativement sur l’image. La colonne à 1536 px utilise une mise à l’échelle uniforme (facteur 1536/1980 ≈ 0,776). Elle permet la comparaison avec les mesures précédentes et ne fixe ni le DPI ni les tailles de contrôle en unités logiques.
+
+| Repère | Maquette HD en px | Ramené à 1536 px de largeur |
+|---|---:|---:|
+| Retraits latéraux / espace entre les deux cartes | ≈ 46 / 26 | ≈ 36 / 20 |
+| Chaque carte principale | ≈ 932 × 398 | ≈ 723 × 309 |
+| Zone intérieure de sélection | ≈ 875 × 267 | ≈ 679 × 207 |
+| Bouton « Importer et transcrire » | ≈ 315 × 48 | ≈ 244 × 37 |
+| Sélecteur micro / actualisation attenante | ≈ 806 × 56 / 54 × 56 | ≈ 625 × 43 / 42 × 43 |
+| Bouton « Démarrer le micro » | ≈ 299 × 68 | ≈ 232 × 53 |
+| Bandeau de reprise : bouton principal / secondaire | ≈ 201 × 45 / 103 × 45 | ≈ 156 × 35 / 80 × 35 |
+| Boutons « Copier » et « Ouvrir » de l’historique | ≈ 116 × 45 chacun | ≈ 90 × 35 chacun |
+| Écart vertical entre les cartes et l’historique / hauteur d’une ligne | ≈ 19 / 71 | ≈ 15 / 55 |
+
+La géométrie à taille comparable confirme les écarts déjà relevés : gouttières latérales, sélection centrée, commandes micro sur une ligne commune, CTA plus hauts et historique structuré horizontalement. La hiérarchie typographique reste marquée par des titres blancs et gras et un texte secondaire bleu atténué. La police et sa graisse exacte restent à déterminer.
+
+**Palette HD.** Pixels RGB relevés dans le fichier original, avec coordonnées depuis le coin supérieur gauche. Les dégradés font varier les valeurs autour de ces points.
+
+| Surface | Coordonnées | Couleur HD | Échantillon de la maquette initiale |
+|---|---:|---|---|
+| Fond périphérique | 20, 602 | `#000710` | `#050A14` |
+| Fond supérieur | 1160, 15 | `#001932` | `#101D35` |
+| Partie haute d’une carte | 650, 208 | `#001E38` | `#18233B` |
+| Sélecteur de source micro | 1600, 340 | `#00223B` | Non relevé |
+| Bouton d’import | 400, 525 | `#686EFF` | `#5052FE` |
+| Bouton de démarrage micro | 1500, 507 | `#FF7372` | `#FE5659` |
+| Bouton d’historique | 1630, 734 | `#002744` | `#1B253D` |
+| Badge vert d’historique | 790, 722 | `#005241` | `#0C4C3F` |
+
+La version HD présente un fond et des surfaces davantage teintés de bleu, avec des accents d’import et de capture plus clairs aux points échantillonnés. Pour une prochaine comparaison, utiliser cette palette et les repères normalisés. Comparer les boutons dans le même état et la géométrie au même viewport logique.
+
 ## Écarts et corrections proposées
 
 | ID / priorité | Capture Whisper → maquette | Correction observable |
