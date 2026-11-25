@@ -4,7 +4,7 @@ Décision : proposer L1 en premier et garder la cascade destructive pour un lot 
 
 # Plan d’implémentation de l’interface et des traitements audio
 
-Base : [design successeur](design-interface-traitements-ui-2026-11-25-revision2.md) et [complément de faisabilité](complement-design-ui-faisabilite-depot-2026-11-25.md), branche `codex/ui-transcriber-impl`, complément versionné en `5060c26f`. Les AC-01 à AC-10 du design s’appliquent intégralement. Le design et son complément ont reçu le verdict indépendant **CLEAN / DESIGN READY** sur le corpus Git incluant le commit 5060c26f. Le plan est soumis à une revue distincte.
+Base : [design successeur](design-interface-traitements-ui-2026-11-25-revision2.md) et [complément de faisabilité](complement-design-ui-faisabilite-depot-2026-11-25.md), branche `codex/ui-transcriber-impl`, complément versionné en `5060c26f`. Les AC-01 à AC-10 du design s’appliquent intégralement. Le design et son complément ont reçu le verdict indépendant **CLEAN / DESIGN READY** sur le corpus Git incluant le commit 5060c26f. La revue indépendante du plan au commit 076eb4c67346d3a2909c39d41a3209bd29e6d929 conclut **CLEAN / PLANS READY**. Les constats PUI-01 à PUI-03 sont fermés. Les prérequis ci-dessous restent applicables.
 
 ## Lots et ordre d’exécution
 
