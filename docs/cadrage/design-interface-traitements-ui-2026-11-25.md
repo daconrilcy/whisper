@@ -1,13 +1,13 @@
 Avancée : le cadrage produit, les exigences et l’architecture candidate sont réunis pour revue.
-Blocage : la suppression exhaustive des anciens traitements et la faisabilité du dépôt Windows restent à confirmer.
+Blocage : le dépôt Windows doit être qualifié ; Q-BP-03 attend l’arbitrage de migration d’une préférence de calcul ambiguë.
 Décision : DESIGN DRAFT ; aucune implémentation ni campagne n’est autorisée par ce document.
 
 # DESIGN — Interface et gestion des traitements audio
 
 **Date :** 25 novembre 2026  
 **Statut :** DRAFT — soumis à revue indépendante  
-**Périmètre visé :** évolution de l’application Windows Whisper existante, worktree `C:/wt/ui-transcriber-impl`, branche `codex/ui-transcriber-impl`.  
-**Base examinée :** `2771b2afe3394804873439314e560cbef7446bdf` et modifications locales présentes au cadrage.  
+**Périmètre visé :** évolution de l’application Windows Whisper existante, worktree `C:/wt/ui-transcriber-impl`, branche `codex/ui-transcriber-impl`.
+**Base examinée :** `2771b2afe3394804873439314e560cbef7446bdf` et modifications locales présentes au cadrage.
 **Autorité :** demande et décisions écrites de l’utilisateur dans la session du 25 novembre 2026. Le « ok go » autorise ce cadrage, pas le code.
 
 ## 1. Objectif et décisions produit
@@ -20,10 +20,10 @@ Décisions acquises :
 - Le chemin d’import est affiché dans un champ plus haut, bleu foncé, sans bordure blanche, avec le libellé à gauche ; Parcourir est vert avec davantage de padding. Le sous-cadre inutile est retiré. Les lignes d’historique n’affichent plus les métadonnées techniques.
 - Le nom d’affichage est indépendant du nom de fichier. Il reprend ce dernier par défaut et l’utilisateur peut le modifier. Quand un transcript exploitable existe, afficher un aperçu de sa première phrase.
 - Les actions de chaque traitement sont : supprimer, ouvrir l’audio original, ouvrir le dossier TXT/SRT, retraiter avec le moteur et le calcul sélectionnés, dupliquer l’audio dans un dossier géré par Whisper en créant un traitement distinct non traité.
-- Supprimer demande toujours confirmation en précisant que l’original sera effacé. La suppression vise tous les traitements qui référencent ce même original et leurs sorties attribuables. Si l’original manque, avertir puis poursuivre le nettoyage des références attribuables. Si plusieurs traitements partagent l’audio, les supprimer tous. Les copies d’octets identiques mais créées comme sources indépendantes ne sont pas les mêmes originaux.
+- Supprimer demande toujours confirmation en précisant que l’original sera effacé. La suppression vise tous les traitements qui référencent ce même original et leurs sorties attribuables. Si l’original manque, avertir et poursuivre si la portée complète reste attestée ; si l’exhaustivité est incertaine, bloquer sans suppression partielle. Si plusieurs traitements partagent l’audio, les supprimer tous. Les copies d’octets identiques mais créées comme sources indépendantes ne sont pas les mêmes originaux.
 - Le réglage du dossier de sortie quitte l’écran principal et se trouve dans Paramètres. Le bouton Paramètres est agrandi.
-- Sans préférence explicite, choisir le calcul Auto et Parakeet s’il est disponible pour le parcours ; sinon choisir Whisper large-v3-turbo s’il est utilisable. Préserver les préférences explicites démontrées. Afficher la disponibilité moteur et le calcul dans des badges colorés avec des noms accessibles. Si aucun moteur n’est utilisable, afficher « Indisponible ». Pour un GPU sélectionné et compatible, afficher son nom. Auto garde la politique existante de choix GPU compatible puis CPU.
-- Le microphone est démarrable quand ses prérequis sont réunis ; expliquer le prérequis manquant. La liste et l’actualisation micro reprennent le bleu du contrôle d’import. Les mentions techniques de spectre précisées par la demande sont masquées, mais la mesure reste active.
+- Choisir modèle et calcul indépendamment. Sans préférence explicite de calcul, choisir Auto. Sans préférence explicite de modèle, choisir Parakeet s’il est disponible pour le parcours ; sinon Whisper large-v3-turbo s’il est utilisable. Si seul l’un de ces choix manque, appliquer son défaut sans remplacer l’autre choix. Préserver les choix explicites démontrés. Afficher la disponibilité moteur et le calcul dans des badges verts/rouges nommés pour l’accessibilité, sans les anciens libellés visibles. Si aucun moteur n’est utilisable, afficher « Indisponible ». Pour un GPU sélectionné et compatible, afficher son nom. Auto garde la politique existante de choix GPU compatible puis CPU.
+- Le microphone est démarrable quand ses prérequis sont réunis ; expliquer le prérequis manquant. La liste et l’actualisation micro reprennent le bleu du contrôle d’import. Masquer « 64 bandes », « −120 à 0 dBFS/Hz », « 0 Hz jusqu’au Nyquist » et « En attente d’une mesure microphone » ; garder la mesure active.
 
 Les choix visuels exacts et les libellés d’erreur sont laissés à l’implémentation de présentation, sous réserve de respecter la direction et les critères ci-dessous.
 
@@ -39,10 +39,10 @@ Les identifiants REQ/UC/AC reprennent le même suffixe que BP. Toute validation 
 | 04 | Ouvrir l’original et le dossier réel des résultats attribués, avec message utile si absent ou inaccessible. | Audio et résultats dans des dossiers séparés : vérifier la cible de chacune des actions. Avec cible absente, aucune ouverture de substitution. |
 | 05 | Retraiter uniquement le traitement choisi avec modèle/calcul demandés. Garder l’ancien résultat jusqu’à publication vérifiée du nouveau. | Avec deux traitements du même audio, vérifier le calcul demandé/effectif et le résultat ciblé. Annulation, échec prépublication et nettoyage interrompu conservent des états vrais et consultables. Réutiliser le contrat RTC existant. |
 | 06 | Dupliquer vers un dossier géré par Whisper ; la copie devient une source indépendante et une nouvelle ligne non traitée, sans écrasement ni transcript. | Dupliquer deux fois, comparer contenus identiques et chemins distincts après réouverture. Un refus ou une copie interrompue laisse l’original et ses sorties intacts et ne crée pas de ligne disponible. |
-| 07 | Confirmer explicitement l’effacement de l’original et la portée ; supprimer tous ses traitements, sorties et traces attribuables. En cas d’original absent, avertir et poursuivre sur les éléments prouvés. | Avec deux traitements de l’original externe et un audio indépendant de mêmes octets : annuler (aucun effet), puis confirmer (cibles exactes effacées, copie indépendante intacte). Vérifier scan/redémarrage, original absent, résultat verrouillé, chemin remplacé après confirmation et interruption après une première suppression. Exposer la progression réelle et permettre une reprise explicite sans élargir la portée. |
+| 07 | Confirmer explicitement l’effacement de l’original et la portée ; supprimer tous ses traitements, sorties et traces attribuables. En cas d’original absent, avertir et poursuivre si la portée complète est attestée. Si elle est incertaine, bloquer avant toute mutation. | Avec deux traitements dans plusieurs destinations de l’original externe et un audio indépendant de mêmes octets : annuler (aucun effet), puis confirmer (cibles exactes effacées, copie indépendante intacte). Tester une destination ancienne rattachée sans provenance suffisante : zéro mutation et motif clair. Vérifier scan/redémarrage, original absent avec portée complète, cible verrouillée avant démarrage, chemin remplacé après confirmation et interruption aux frontières intention/effet/ack/journal/compaction/rescan/redémarrage. Exposer la progression réelle et permettre une reprise explicite sans élargir la portée. |
 | 08 | Configurer la destination dans Paramètres ; admissions futures l’utilisent sans réattribuer les traitements déjà admis. | Changer/annuler au clavier et à la souris, rouvrir les réglages, comparer destination nouvelle et destination d’un travail antérieur. Le contrôle n’apparaît plus sur l’accueil. |
-| 09 | Sans choix, Auto+Parakeet utilisable, sinon Turbo utilisable. Préserver choix explicite et distinguer disponibilité, calcul demandé et moteur effectif. | Profils sans choix avec Parakeet, Turbo seul et aucun moteur ; profils avec choix explicite ; Auto, CPU, GPU compatible nommé. Le cas sans moteur montre le badge rouge « Indisponible ». Vérifier que les résultats d’inspection périmés ne remplacent pas un choix plus récent. |
-| 10 | Démarrer le micro si modèle, source et état de l’application le permettent ; exposer une cause discriminante sinon. Garder les mesures et retirer les textes techniques demandés. | Sur le binaire de remise et une combinaison modèle/worker/runtime qualifiée, vérifier source, capture, texte confirmé et sorties. Répéter modèle absent puis source absente ; vérifier le diagnostic, le style, le spectre réactif et l’absence des mentions demandées. |
+| 09 | Sans choix indépendant, Auto pour le calcul et Parakeet utilisable, sinon Turbo utilisable pour le modèle. Préserver séparément les choix explicites. Présenter des badges verts/rouges sans « Moteur effectif » ni « Calcul demandé » visible ; conserver des noms accessibles. | Tester les combinaisons modèle/calcul : aucun choix, seul modèle choisi, seul calcul choisi, les deux choisis ; Parakeet, Turbo seul et aucun moteur ; Auto, CPU, GPU compatible nommé. Vérifier que le badge indique le moteur disponible ou « Indisponible » et que le badge calcul indique Auto, CPU ou le nom du GPU. Tester le profil historique FollowProbe selon la migration spécifiée et vérifier l’absence des libellés visibles supprimés. Vérifier les résultats d’inspection périmés. |
+| 10 | Démarrer le micro si modèle, source et état de l’application le permettent ; exposer une cause discriminante sinon. Garder les mesures et retirer les quatre libellés techniques : « 64 bandes », « −120 à 0 dBFS/Hz », « 0 Hz jusqu’au Nyquist », « En attente d’une mesure microphone ». | Sur le binaire de remise et une combinaison modèle/worker/runtime qualifiée, vérifier source, capture, texte confirmé et sorties. Répéter modèle absent puis source absente ; vérifier le diagnostic, le style, le spectre réactif et l’absence explicite de chacun des quatre libellés. |
 
 ## 3. Modèle du domaine et frontières
 
@@ -57,12 +57,23 @@ Les identifiants REQ/UC/AC reprennent le même suffixe que BP. Toute validation 
 
 | Couche | Responsabilité proposée |
 |---|---|
-| `whisper-desktop/src/ui` | Présenter les états, mesurer la géométrie de la carte et traduire un geste en intention. Aucun accès disque ou commande système depuis la vue. Un événement de dépôt admis ne déclenche pas de seconde tâche par réentrée UI. |
-| `whisper-core` | Domaine, politiques, admission, génération, portée et confirmation. Types/ports indépendants d’egui, Win32 et stockage concret. Chaque résultat d’effet est corrélé à l’opération et à la génération concernées. |
-| `whisper-adapters` | Persistance structurée, archives, index de destinations, lecture bornée du TXT publié, copies vérifiées et effets fichiers. La première phrase est rattachée à la génération publiée lue. |
-| Composition desktop et adaptateurs Windows privés | Injecter catalogue et effets OS ; ouvrir une cible vérifiée via son chemin, sans assembler une commande libre. Les workers gardent leur protocole. |
+| **A-01 — Présentation desktop** `whisper-desktop/src/ui` | Présenter les états, mesurer la géométrie de la carte et traduire un geste en intention. Aucun accès disque ou commande système depuis la vue. Un événement de dépôt admis ne déclenche pas de seconde tâche par réentrée UI. |
+| **A-02 — Domaine/application** `whisper-core` | Domaine, politiques, admission, génération, portée et confirmation. Types/ports indépendants d’egui, Win32 et stockage concret. Chaque résultat d’effet est corrélé à l’opération et à la génération concernées. |
+| **A-03 — Adaptateurs** `whisper-adapters` | Persistance structurée, archives, index de destinations, lecture bornée du TXT publié, copies vérifiées et effets fichiers. La première phrase est rattachée à la génération publiée lue. |
+| **A-04 — Composition/Windows** desktop et adaptateurs Windows privés | Injecter catalogue et effets OS ; ouvrir une cible vérifiée via son chemin, sans assembler une commande libre. Les workers gardent leur protocole. |
 
-Conserver le graphe de dépendances existant (`desktop → core + adapters`, `adapters → core`, workers → `worker-common + core`). Toute dépendance interne/externe nouvelle, changement de manifeste, code système ou étape de qualification doit avoir une autorisation précise avant implémentation. Le dépôt ciblé peut nécessiter du code système Windows, proposé séparément à la section 6 ; cette proposition n’est pas une autorisation.
+Conserver le graphe existant : `desktop → adapters + core`, `adapters → core`, `worker-cpu → worker-common + core`, `worker-gpu → worker-common + core`, `worker-parakeet-cpu → core`, `worker-common → core`, `bootstrap → adapters + core`. Toute dépendance interne/externe nouvelle, changement de manifeste, code système ou étape de qualification doit avoir une autorisation précise avant implémentation. Le dépôt ciblé peut nécessiter du code système Windows, proposé séparément à la section 6 ; cette proposition n’est pas une autorisation. Les manifestes actuels et `Cargo.lock` sont la source de vérité pour la revue et la planification.
+
+Les E/S disque restent hors du fil UI ; les canaux de commande/résultat restent bornés, leur saturation visible, et le canal d’arrêt micro est préservé. Toute réponse asynchrone porte l’identité d’opération/génération afin qu’un résultat obsolète ne modifie pas une sélection ou génération plus récente.
+
+Preuves statiques de départ : historique et chemins optionnels (`crates/whisper-core/src/application/contracts.rs`, `crates/whisper-adapters/src/worker_ipc/runtime/import.rs`, `runtime/support.rs`, `archive/recovery.rs`), journal append-only (`crates/whisper-adapters/src/queue_store.rs`), identité et suppression via handle (`crates/whisper-adapters/src/windows_file_identity.rs`), politique de remplacement (`crates/whisper-adapters/src/worker_ipc/runtime/duplicates.rs`, [design de retraitement ciblé](design-retraitement-cible.md)), préférences (`crates/whisper-core/src/path_settings.rs`, `crates/whisper-desktop/src/ui/model/view/settings.rs`), catalogue et prérequis micro (`crates/whisper-desktop/src/root.rs`, `src/ui/model/view/microphone.rs`). Versions déclarées : `rust-toolchain.toml`, `Cargo.toml` et `Cargo.lock` (Rust 1.98.1, édition 2024, eframe/egui 0.35.0, winit 0.30.13, windows 0.62.2 selon l’inspection statique). Le design visuel existant est [cadré ici](plan-corrections-visuelles-ui-transcripteur-2026-11-24.md).
+
+### Décisions techniques proposées
+
+- **DEC-T01 — Persistance des traitements :** étendre le stockage structuré existant avec nom d’affichage, provenance de source, destination par admission et générations. Tenir un index versionné des destinations connues ; conserver un état préparé pour réconcilier une duplication interrompue.
+- **DEC-T02 — Retraitement et suppression :** réutiliser admission et remplacement ciblé RTC pour le retraitement. La suppression en cascade est une opération distincte, confirmée et reprenable, sans successeur.
+- **DEC-T03 — Dépôt ciblé :** si le point de dépôt n’est pas exposé à egui, étudier un adaptateur privé `IDropTarget` sur le HWND, avec hit-test depuis la géométrie courante. Suspendu à RISK-T02 et à l’autorisation requise.
+- **DEC-T04 — Préférences :** ajouter l’origine explicite/défaut aux préférences nouvelles. Choisir les défauts modèle et calcul indépendamment. Pour l’ancien `FollowProbe`, demander la décision produit indiquée sous Q-BP-03 : cette valeur peut représenter un clic CPU/GPU et n’identifie pas lequel. Pour un Turbo ancien sans provenance, appliquer le nouveau défaut Parakeet s’il est disponible, sinon conserver Turbo ; la décision utilisateur accepte le risque de remplacer un choix Turbo explicite impossible à distinguer d’un défaut matérialisé. Les profils sans modèle enregistré reçoivent aussi Parakeet puis Turbo.
 
 ## 4. Transitions et invariants
 
@@ -88,19 +99,19 @@ Créer la copie audio dans le stockage géré, sans collision et avec vérificat
 
 ### Suppression en cascade (07)
 
-1. Résoudre l’original, les traitements le référençant, leurs générations, les destinations connues, états récupérables et copies appartenant à cette source. Ne pas utiliser l’égalité SHA seule.
-2. Vérifier qu’aucun traitement actif ou admission concurrente ne change la portée. Figer les chemins et identités attestés, puis afficher la portée et demander confirmation explicite « l’audio original sera effacé », même si son chemin est hors stockage Whisper.
-3. Après confirmation, revalider les identités et la provenance et sérialiser avec admissions/publications/reprises. Un fichier remplacé au même chemin, une destination incertaine, une cible verrouillée ou un conflit d’identité arrête la passe avant la mutation concernée et oblige à présenter le nouvel état/confirmation nécessaire.
-4. Effacer l’objet vérifié via la primitive Windows d’identité fichier disponible. Distinguer absence, refus d’accès et cible disparue. Si l’original est absent, avertir et poursuivre uniquement pour les sorties et historiques attestés.
-5. Persister progression et restants. Après erreur partielle, ne pas prétendre à une suppression complète ni inventer la restauration des éléments déjà effacés. Proposer reprise explicite, nouvelle confirmation et revalidation bornée aux restants de la portée initiale.
-6. À la clôture, purger les références d’historique, index, file, réservations, snapshot et récupération attribuables, tout en préservant les éléments non ciblés. Une simple entrée Remove dans le journal append-only ne suffit pas. Rescan et redémarrage doivent laisser les lignes supprimées absentes.
+1. Résoudre l’original, les traitements le référençant, leurs générations, les destinations connues, états récupérables et copies appartenant à cette source. Ne pas utiliser l’égalité SHA seule. Si une classe de destinations ou références peut manquer, ou si sa provenance est incertaine, bloquer avant confirmation et avant toute mutation. Un ancien dossier peut être rattaché pour examen, mais un chemin seul n’est pas une preuve.
+2. Vérifier qu’aucun traitement actif ou admission concurrente ne change la portée. Préparer le plan complet avec chemins, identités et destinations attestés, puis le persister durablement avant de présenter la confirmation explicite « l’audio original sera effacé », même si son chemin est hors stockage Whisper. La confirmation n’est proposée qu’après persistance réussie.
+3. Après confirmation, refaire un préflight de toutes les cibles et de la portée avant le premier effet. Un fichier remplacé au même chemin, une destination devenue incertaine, une cible verrouillée ou un conflit d’identité interdit le démarrage de toute la passe. Persister ensuite l’intention par cible et la portée confirmée avant l’effet correspondant ; ne jamais continuer vers d’autres cibles si une divergence pré-effet est connue.
+4. Effacer l’objet vérifié via la primitive Windows d’identité fichier disponible. Distinguer absence confirmée, refus d’accès et identité divergente. Si l’original est absent, avertir et poursuivre uniquement si la portée complète reste attestée.
+5. Enregistrer durablement l’intention avant chaque effet et l’observation après. Au redémarrage, réconcilier toute intention sans accusé : cible absente = absence constatée, sans prétendre que l’application l’a effacée ; même identité encore présente = arrêt jusqu’à action explicite et nouvelle confirmation ; identité différente = blocage sans toucher la cible. Reprise limitée aux cibles confirmées initialement puis revalidées.
+6. Pendant l’opération, projeter l’état durable par cible : les cibles terminées ne sont plus présentées comme traitements actifs, et les cibles restantes gardent leur statut d’échec/reprise visible. Ne pas poser un tombstone global qui cacherait ces restants. Une fois toutes les cibles clôturées, écrire durablement les tombstones de clôture, puis compacter journaux/index sans les éléments ciblés. Commuter vers la nouvelle version par un protocole récupérable laissant toujours disponible l’ancienne version ou la nouvelle complète. Au redémarrage, lire l’état d’opération avant les archives et masquer seulement les cibles clôturées ; celles en cours restent visibles. Ne retirer l’état d’opération qu’après rescan concluant et preuve que la version active ne contient plus les références ciblées. Préserver toutes les entrées non ciblées.
 
-La cascade multi-fichiers n’est pas transactionnelle. Toute erreur conserve un état consultable exact. Si l’exhaustivité historique ne peut pas être prouvée, le comportement reste soumis à Q-BP-01 ; aucun effacement partiel silencieux.
+La cascade multi-fichiers n’est pas transactionnelle. Toute erreur conserve un état consultable exact. La portée incertaine, y compris lorsque l’original est déjà absent, bloque avant la première mutation ; aucun effacement partiel silencieux. Une interruption après mutation conserve l’état de l’opération et rend les éléments restants visibles. Si l’original manque et que la portée complète est attestée, avertir puis poursuivre la purge complète des références prouvées.
 
 ### Destination, modèle et microphone (08–10)
 
 - Le changement de sortie ne modifie que les admissions futures ; chaque traitement garde sa destination déjà attribuée.
-- Distinguer origine de préférence, disponibilité par parcours, calcul demandé et backend effectif. Les inspections asynchrones périmées sont ignorées. Si le choix Parakeet/Turbo par défaut est réellement absent, appliquer Auto+Parakeet utilisable, puis Turbo utilisable. Préserver prudemment les préférences anciennes ambiguës et ne pas réinterpréter `FollowProbe` comme CPU ou GPU choisi par l’utilisateur.
+- Distinguer les origines modèle/calcul, disponibilité par parcours, calcul demandé et backend effectif. Les inspections asynchrones périmées sont ignorées. Appliquer les défauts indépendamment : Auto si préférence de calcul absente ; Parakeet utilisable, puis Turbo utilisable, si préférence modèle absente. Appliquer aussi le défaut Parakeet aux Turbo enregistrés sans provenance, conformément à DEC-T04. Le traitement de `FollowProbe` reste en attente de Q-BP-03 : ne pas inventer le choix CPU/GPU historique.
 - Le bouton micro vérifie indépendamment modèle/artefact, source choisie, destination et état d’activité. Une cause non disponible est exposée au lieu d’un simple bouton gris. Le calcul visuel du spectre reste en marche même si ses annotations sont cachées. La qualification dans la fenêtre et sur la remise reste à l’utilisateur.
 
 ## 5. Diagnostic statique de disponibilité des moteurs
@@ -111,11 +122,11 @@ Avant toute remise, le profil doit être choisi explicitement dans un lot autori
 
 ## 6. Risques, inconnues et décisions nécessaires
 
-### Q-BP-01 — couverture des anciennes références à l’audio (STRUCTURING)
+### Décision Q-BP-01 — couverture des anciennes références à l’audio (STRUCTURING, résolue)
 
 Les historiques actuels sont scannés par racine de destination ; certaines entrées exposent des chemins optionnels. Une archive peut prouver un chemin et le SHA observé sans prouver l’objet source initial. Un index futur couvrirait les destinations enregistrées, mais ne retrouve pas automatiquement les anciennes destinations non connues ni la provenance manquante. Le SHA, le nom voisin et l’absence dans la vue courante ne prouvent pas la cascade exhaustive.
 
-**Question à l’autorité produit :** pour une ancienne classe d’entrées dont l’application ne peut pas prouver qu’elle a retrouvé toutes les références, bloquer la suppression jusqu’à vérification (avec rattachement possible des anciennes destinations) ou autoriser l’effacement partiel des seuls éléments prouvés avec avertissement explicite ? **Recommandation : bloquer la suppression complète et permettre d’abord le rattachement/vérification ; ne jamais présenter une cascade partielle comme complète.** La réponse utilisateur est attendue.
+**Décision utilisateur du 25 novembre 2026 :** bloquer la suppression si la cascade est incertaine. Un ancien dossier peut être rattaché puis examiné ; le rattachement du chemin seul ne suffit pas. Tant que les références complètes ne sont pas attestées, ne pas confirmer ni effectuer de suppression partielle. Si l’original est réellement absent mais que la portée complète est attestée, avertir puis poursuivre la purge complète.
 
 ### RISK-T02 — dépôt ciblé dans la carte (PARTIAL)
 
@@ -125,7 +136,11 @@ Proposition d’étape de faisabilité isolée : au plus 30 minutes sur WAV synt
 
 ### Q-BP-02 — détails réversibles (DETAIL)
 
-Fixer la règle de segmentation de la première phrase (ponctuation absente, abréviation et extrait long) avant AC-03 final. Fixer les couleurs exactes ou leur seuil seulement si la revue visuelle l’exige ; ne pas inventer de seuil d’acceptation. Ces choix restent réversibles.
+La première phrase est le premier segment non vide se terminant par `.`, `?` ou `!` ; si aucun signe terminal n’existe, utiliser la première ligne non vide. Limiter l’extrait à la largeur disponible avec ellipse sans modifier le transcript. Les abréviations peuvent donc écourter l’aperçu ; c’est un détail de présentation réversible. Fixer les couleurs exactes lors du choix visuel, sans inventer de seuil d’acceptation.
+
+### Q-BP-03 — migration de `FollowProbe` (STRUCTURING)
+
+Un ancien `FollowProbe` peut provenir d’un choix CPU ou GPU, mais l’enregistrement ne précise pas lequel. La préférence de calcul explicite ne peut donc pas être reconstituée sans arbitrage. **Décision requise :** préserver le comportement historique `FollowProbe` (recommandé afin de ne pas remplacer un choix manuel perdu), ou le migrer vers Auto (ce qui applique le nouveau défaut aux profils concernés).
 
 ### RISK-T03 — exécutable et ressources moteur
 
@@ -143,11 +158,11 @@ Le diagnostic de la section 5 est statique et compatible avec le symptôme, mais
 | BP-06 | REQ/UC/AC-06 | D-06 | A-02, A-03, DEC-T01 |
 | BP-07 | REQ/UC/AC-07 | D-07 | A-02, A-03, DEC-T01/02, Q-BP-01 |
 | BP-08 | REQ/UC/AC-08 | D-08 | A-01, A-02 |
-| BP-09 | REQ/UC/AC-09 | D-09 | A-01, A-02, A-04, DEC-T04 |
+| BP-09 | REQ/UC/AC-09 | D-09 | A-01, A-02, A-04, DEC-T04, Q-BP-03 |
 | BP-10 | REQ/UC/AC-10 | D-10 | A-01, A-02, A-04, RISK-T03 |
 
 ## 8. Limites de preuve et suite
 
-Les sources statiques établissent les points d’extension proposés, mais pas le fonctionnement, la sûreté du cycle de vie Windows, les résultats de suppression, les moteurs de la remise ni la conformité visuelle. Tests produit, tests de fenêtre, campagne Cargo et spike Windows : **NOT RUN**. Ce design ne change aucune préférence existante et n’autorise aucune écriture de code, modification de manifestes, téléchargement, compilation, exécution de spike ou remise d’un nouvel EXE.
+Les sources statiques établissent les points d’extension proposés, mais pas le fonctionnement, la sûreté du cycle de vie Windows, les résultats de suppression, les moteurs de la remise ni la conformité visuelle. Tests produit, tests de fenêtre, campagne Cargo et spike Windows : **NOT RUN**. Ce design n’autorise aucune écriture de code, modification de manifestes, téléchargement, compilation, exécution de spike ou remise d’un nouvel EXE.
 
-Suite : fermer Q-BP-01 et Q-BP-02 selon les décisions produit utiles, corriger le candidat après revue indépendante, puis demander une revue de design. Le statut READY et tout plan d’implémentation dépendront de la fermeture des réserves et d’une autorisation distincte d’élaborer le plan. Toute implémentation nécessitera ensuite son propre accord écrit précis et le routage prévu vers `rust_implementer`.
+Suite : intégrer les constats de revue. Q-BP-01 est résolue par la décision utilisateur ; Q-BP-02 est un détail réversible confié au choix de conception UI dans les limites des AC ; Q-BP-03 attend un arbitrage. RISK-T02 demeure PARTIAL et bloque DESIGN READY jusqu’à preuve d’intégration du dépôt dans la fenêtre ou spike distinct expressément autorisé. Tout plan d’implémentation dépendra d’un design READY et de l’autorisation d’élaborer le plan. Toute implémentation nécessitera ensuite son propre accord écrit précis et le routage prévu vers `rust_implementer`.
