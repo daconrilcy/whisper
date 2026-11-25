@@ -131,6 +131,8 @@ $uiTranscriberCommandMatrix = @($clippyCorrectionsProfiles) + @(
     ,@('test')
     ,@('test','-p','whisper-desktop')
     ,@('build','-p','whisper-desktop')
+    ,@('build','-p','whisper-desktop','--features','personal-install')
+    ,@('test','-p','whisper-desktop','--features','personal-install')
 )
 $uiTranscriberProfiles = @(
     $uiTranscriberCommandMatrix | ForEach-Object { ConvertTo-Json -InputObject ([string[]]$_) -Compress }
@@ -1030,6 +1032,9 @@ function Invoke-PackagePolicySelfTests {
     $uiBuildNegative = 0
     foreach ($invalidUiArgs in @(
         @('build','-p','whisper-desktop','--release'),
+        @('build','-p','whisper-desktop','--features','personal-install','--release'),
+        @('build','-p','whisper-desktop','--features','personal-install,recette-hooks'),
+        @('build','-p','whisper-core','--features','personal-install'),
         @('build','-p','whisper-core'),
         @('clippy','--workspace')
     )) {
