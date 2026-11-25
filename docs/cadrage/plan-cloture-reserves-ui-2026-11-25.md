@@ -4,10 +4,10 @@ Décision : plan complémentaire prêt pour revue ; aucune nouvelle commande Car
 
 # Plan complémentaire — clôture des réserves UI
 
-**Date :** 25 novembre 2026  
-**Statut :** proposition de qualification et de correction du design  
-**Base :** design révisé [livré avec réserves au cycle 2/2](design-interface-traitements-ui-2026-11-25-revision.md), commit `3c5098d3`.  
-**Autorité :** accord utilisateur du 25 novembre 2026 pour créer ce livrable distinct, traiter DR-09 et cadrer une nouvelle tentative de fermeture de DR-02. Cet accord ne vaut pas autorisation d’exécuter une nouvelle campagne Cargo ou de modifier le code produit.
+**Date :** 25 novembre 2026
+**Statut :** proposition de qualification et de correction du design
+**Base :** design révisé [livré avec réserves au cycle 2/2](design-interface-traitements-ui-2026-11-25-revision.md), commit `3c5098d3`.
+**Autorité :** accord utilisateur du 25 novembre 2026 pour créer ce livrable distinct, traiter DR-09 et cadrer une nouvelle tentative de fermeture de DR-02. Cet accord ne vaut pas autorisation d’écrire le lock, d’exécuter une nouvelle commande Cargo ou de lancer le harness sous Windows.
 
 ## 1. DR-09 — comportement et visuel du dépôt
 
@@ -15,11 +15,11 @@ Faire du rectangle extérieur de la carte « Importer un fichier audio » la zon
 
 Supprimer le sous-cadre intérieur sombre autour du chemin et des commandes. La bordure en pointillés demeure un traitement visuel de la carte entière ; elle ne forme pas une seconde zone de dépôt. Le chemin, Parcourir et « Importer et transcrire » restent visibles dans la carte selon la composition du design visuel compatible.
 
-Le critère micro nomme la référence : sélecteur et actualisation utilisent le même bleu visuel que le bouton « Importer et transcrire ». Vérifier le rendu côte à côte dans la même capture, puis vérifier clavier et focus pour les trois contrôles.
+Le critère micro nomme la référence : sélecteur et actualisation utilisent le même bleu visuel que le bouton « Importer et transcrire ». Vérifier le rendu côte à côte dans la même capture, puis vérifier clavier et focus pour les trois contrôles. Ces contrôles visuels appartiennent à la recette de l’application après implémentation ; le harness de dépôt n’inclut ni le champ audio ni ce bouton.
 
 ### Vérifications d’acceptation DR-09
 
-- Déposer un WAV puis un MP3 dans le titre, dans l’espace vide, sur le champ et sur une commande : chaque dépôt sélectionne un fichier, ne lance aucune transcription et ne déclenche pas le bouton sous-jacent.
+- Dans la preuve harness autorisée, déposer le WAV synthétique existant dans le titre, l’espace vide et aux coordonnées d’une commande : chaque dépôt sélectionne le fichier, ne lance aucun traitement et ne déclenche pas d’action UI sous-jacente. Le harness ne contient pas de MP3 ; le test MP3 est réservé à la recette produit AC-02 après implémentation.
 - Déposer hors du rectangle de la carte : aucune sélection ni tâche nouvelle.
 - La carte n’a pas de sous-cadre intérieur sombre ; la bordure pointillée visible correspond au bord extérieur de la carte.
 - L’UI montre explicitement les quatre résultats manquants signalés en revue : sous-cadre retiré, métadonnées techniques d’historique absentes, accès Paramètres agrandi, sélecteur et actualisation micro dans le bleu de « Importer et transcrire ».
@@ -37,12 +37,13 @@ Le critère micro nomme la référence : sélecteur et actualisation utilisent l
 
 1. Relire à froid le manifeste autonome, son `Cargo.lock`, les entrées correspondantes du lock racine et les manifests des versions déjà présentes localement. Produire un relevé des dépendances activées par cible et des entrées exactes attendues ; ne pas affirmer une cause tant que le relevé ne réconcilie pas le message Cargo.
 2. Si une arête ou entrée exacte est démontrée, préparer un diff limité au seul lock du harness, tiré exclusivement de versions et checksums déjà verrouillés. Si l’exactitude ne peut pas être démontrée statiquement, arrêter et demander une décision sur une voie de diagnostic compatible avec les gardes ; ne pas enlever `--locked`, télécharger, générer le lock, modifier le lock racine ou élargir la garde par supposition.
-3. Après examen et autorisation explicite de la commande résultante, effectuer au plus un build par la signature déjà enregistrée dans la garde. Respecter le préflight du worktree, le seuil d’espace disque, les racines d’écriture, `--offline --locked` et l’arrêt sur échec. Aucun retry n’est implicite.
-4. Si le build réussit, lancer l’EXE du harness autorisé et capturer les observations : dépôt accepté une fois dans la carte, rejet sans effet à l’extérieur, test WAV/MP3, conservation de sélection sur rejet, redimensionnement, DPI, révocation à la fermeture et enregistrement après réouverture. Si un de ces contrôles échoue ou ne peut être observé, DR-02 reste ouvert.
+3. La seule allowlist de ce package se trouve actuellement dans la modification locale non commitée de `ci/guard-level1.ps1`, worktree `C:\wt\ui-transcriber-impl`, lot `target/parakeet-tests/ui-transcriber-impl`. Avant toute exécution, examiner le diff ciblé et confirmer que la politique autorise exclusivement le manifeste et le package listés ci-dessus ; refaire la vérification `git diff --check -- ci/guard-level1.ps1` et exécuter le SelfTest via `.\ci\guard-level1.ps1 -SelfTest -LotRoot 'target/parakeet-tests/ui-transcriber-impl'`. Un changement absent, différent ou invalide de cette garde arrête le travail jusqu’à versionnement autorisé de la politique.
+4. Toute tentative future exige un nouvel accord écrit couvrant explicitement toute modification de `spikes/ui-drop-harness/Cargo.lock`, le build gardé et le lancement/observation Windows. Après cet accord, au plus une compilation, dans une fenêtre totale de 30 minutes, est permise avec la commande exacte : `.\ci\guard-level1.ps1 -LotRoot target/parakeet-tests/ui-transcriber-impl -CargoArgsJson '["build","--manifest-path","spikes/ui-drop-harness/Cargo.toml","-p","ui-drop-harness"]'`. Refaire le préflight du worktree, vérifier au moins 30 Gio libres, l’absence de processus concurrents, TEMP/TMP/LOCALAPPDATA sous le lot, `CARGO_HOME` canonique `target/cargo-home-shared/`, `CARGO_TARGET_DIR` canonique `target/parakeet-tests/cargo-shared/` et les contrôles de liens/jonctions. La garde doit imposer `--offline --locked` ; arrêter immédiatement sur échec, sans retry ni commande alternative.
+5. Si le build réussit, lancer l’EXE seulement sous l’autorisation ci-dessus avec le WAV synthétique local. Observer l’acceptation unique dans tout le rectangle de carte (titre, vide, coordonnées champ/commandes), le rejet hors carte sans changement, le non-déclenchement du traitement, le redimensionnement, 100/150/200 % si disponibles, la révocation à la fermeture et la réinscription après réouverture. Les contrôles du champ, Parcourir, du CTA, des couleurs, de l’historique et du MP3 restent des vérifications distinctes de l’application après implémentation. Si un de ces contrôles de faisabilité échoue ou ne peut être observé, DR-02 reste ouvert.
 
 ### Critère de fermeture DR-02
 
-Un build gardé réussi et une observation Windows directe montrant le hit-test sur toute la carte, le rejet hors carte, une seule sélection par dépôt et un cycle fermeture/réouverture propre sont requis. Une compilation seule, une lecture statique, un test Cargo sans fenêtre ou une capture sans interaction réelle ne ferme pas DR-02.
+Un build gardé réussi et une observation Windows directe montrant le hit-test sur toute la carte, le rejet hors carte, une seule sélection par dépôt, le redimensionnement, un changement d’échelle DPI et un cycle fermeture/réouverture propre sont requis. Une compilation seule, une lecture statique, un test Cargo sans fenêtre ou une capture sans interaction réelle ne ferme pas DR-02.
 
 ## 3. Priorité visuelle et traçabilité
 
