@@ -34,6 +34,7 @@ mod publication;
 mod recovery;
 mod source;
 mod storage;
+mod treatment_metadata;
 
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -43,6 +44,7 @@ use campaign::campaign_archive_snapshot;
 pub(crate) use campaign::{
     assert_campaign_archive, campaign_gate, record_campaign_operation_result,
 };
+pub(crate) use cleanup::CascadeTargetHandles;
 #[cfg(any(test, windows))]
 use cleanup::cleanup_plan_path;
 #[cfg(test)]
@@ -66,17 +68,19 @@ use journal::{
     read_segments, validate_segment_journal, validate_unified_resume_prefix, visit_segments,
     visit_segments_read_only,
 };
+pub(crate) use publication::persisted_file_identity;
 use publication::{
     apply_publication_intent, export_install_temporary_path, install_publication_exports,
-    load_publication_intent, persisted_file_identity, publication_index_path,
-    publication_reservation_path, read_publication_index, reserve_export_basename,
-    write_publication_index, write_publication_intent,
+    load_publication_intent, publication_index_path, publication_reservation_path,
+    read_publication_index, reserve_export_basename, write_publication_index,
+    write_publication_intent,
 };
 #[cfg(test)]
 use publication::{
     install_publication_exports_with, install_publication_exports_with_copy_hook,
     reconcile_replaced_exports, write_publication_reservation,
 };
+pub(crate) use recovery::ResumeGenerationEvidence;
 #[cfg(test)]
 use recovery::scan_generation;
 pub use recovery::scan_live_recoveries;
@@ -89,6 +93,9 @@ pub(crate) use source::source_output_samples;
 use source::{hex, segmented_pcm_manifest};
 use storage::{
     copy_replace_streamed, write_new_synced, write_replace_streamed, write_replace_synced,
+};
+pub(crate) use treatment_metadata::{
+    HistoryMetadataKey, history_artifacts, read_history_display_names,
 };
 
 #[cfg(test)]
@@ -218,6 +225,8 @@ pub struct ArchiveEntry {
     pub generation: Generation,
     pub complete: bool,
     pub source_sha256: String,
+    pub source_path: Option<String>,
+    pub text_path: Option<String>,
     pub diagnostic: Option<String>,
     pub export_basename: Option<String>,
     pub publication_recovery: bool,
@@ -265,41 +274,48 @@ struct PublicationIntent {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct CleanupObjectIdentity {
-    volume_serial: u64,
-    file_id: [u8; 16],
-    is_directory: bool,
+pub(crate) struct CleanupObjectIdentity {
+    pub(crate) volume_serial: u64,
+    pub(crate) file_id: [u8; 16],
+    pub(crate) is_directory: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct CleanupObject {
-    relative_path: String,
-    identity: CleanupObjectIdentity,
-    sha256: Option<String>,
+pub(crate) struct CleanupObject {
+    pub(crate) relative_path: String,
+    pub(crate) identity: CleanupObjectIdentity,
+    pub(crate) sha256: Option<String>,
     #[serde(default = "cleanup_object_owned_default")]
-    owned: bool,
-    removed: bool,
-    error: Option<String>,
+    pub(crate) owned: bool,
+    #[serde(default)]
+    #[serde(skip_serializing_if = "bool_is_false")]
+    pub(crate) removal_intent: bool,
+    pub(crate) removed: bool,
+    pub(crate) error: Option<String>,
 }
 
 fn cleanup_object_owned_default() -> bool {
     true
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct CleanupAncestor {
-    relative_path: String,
-    identity: CleanupObjectIdentity,
+fn bool_is_false(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct CleanupTarget {
-    treatment: TreatmentIdentity,
-    source_sha256: String,
-    ancestors: Vec<CleanupAncestor>,
-    objects: Vec<CleanupObject>,
+pub(crate) struct CleanupAncestor {
+    pub(crate) relative_path: String,
+    pub(crate) identity: CleanupObjectIdentity,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct CleanupTarget {
+    pub(crate) treatment: TreatmentIdentity,
+    pub(crate) source_sha256: String,
+    pub(crate) ancestors: Vec<CleanupAncestor>,
+    pub(crate) objects: Vec<CleanupObject>,
     #[serde(default)]
-    container: Option<CleanupObject>,
+    pub(crate) container: Option<CleanupObject>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -469,6 +485,10 @@ struct CapturedPartReference {
 }
 
 impl ArchiveStore {
+    pub(crate) fn replace_cascade_metadata(path: &Path, bytes: &[u8]) -> Result<(), String> {
+        write_replace_synced(path, bytes)
+    }
+
     #[cfg(windows)]
     pub fn browse_treatment_folder(destination: &Path) -> Option<String> {
         let initial = destination.join("transcriptions");

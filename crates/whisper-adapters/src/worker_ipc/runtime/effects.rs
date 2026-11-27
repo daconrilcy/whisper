@@ -88,13 +88,38 @@ impl ImportRuntime {
                 gain_db,
                 events,
             ),
-            ImportEffect::Enqueue(request) => self.enqueue(request, events),
-            ImportEffect::ConfirmDuplicateImport { prompt, choice } => {
-                match self.confirm_duplicate_import(*prompt, choice, events) {
-                    DuplicateEffect::Return => return,
-                    DuplicateEffect::Continue(result) => result,
-                }
+            ImportEffect::Enqueue(request) => self.enqueue(request, None, events),
+            ImportEffect::EnqueueForTranscription(request) => self.enqueue(
+                request,
+                Some(whisper_core::ports::ImportQueueIntent::Transcribe),
+                events,
+            ),
+            ImportEffect::ReprocessHistoryTreatment(operation) => {
+                self.reprocess_history_treatment(operation, events)
             }
+            ImportEffect::DuplicateHistoryAudio(operation) => {
+                self.duplicate_history_audio(operation, events)
+            }
+            ImportEffect::PrepareCascadeRemoval(request) => {
+                self.prepare_cascade_removal(request, events)
+            }
+            ImportEffect::ConfirmCascadeRemoval(operation) => {
+                self.confirm_cascade_removal(operation, events)
+            }
+            ImportEffect::CancelCascadeRemoval(operation) => {
+                self.cancel_cascade_removal(operation, events)
+            }
+            ImportEffect::RetryCascadeRemoval(operation) => {
+                self.retry_cascade_removal(operation, events)
+            }
+            ImportEffect::ConfirmDuplicateImport {
+                prompt,
+                choice,
+                intent,
+            } => match self.confirm_duplicate_import(*prompt, choice, intent, events) {
+                DuplicateEffect::Return => return,
+                DuplicateEffect::Continue(result) => result,
+            },
             ImportEffect::ReleaseSourceBinding {
                 job_id,
                 generation,
@@ -113,6 +138,40 @@ impl ImportRuntime {
                 generation,
                 destination,
             } => self.remove_queued(job_id, generation, destination, events),
+            ImportEffect::SetQueueIntent {
+                job_id,
+                generation,
+                destination,
+                intent,
+                request,
+            } => match request {
+                Some(request)
+                    if request.job_id == job_id
+                        && request.generation == generation
+                        && request.destination == destination
+                        && intent == Some(whisper_core::ports::ImportQueueIntent::Transcribe) =>
+                {
+                    self.set_queue_intent_with_request(request, events)
+                }
+                Some(_) => Err((
+                    job_id,
+                    generation,
+                    "InvalidInput: l’identité de la requête choisie ne correspond pas à la file"
+                        .into(),
+                )),
+                None => self.set_queue_intent(job_id, generation, destination, intent, events),
+            },
+            ImportEffect::SuspendQueueIntent {
+                job_id,
+                generation,
+                destination,
+            } => self.suspend_queue_intent(job_id, generation, destination, events),
+            ImportEffect::SetQueueStatus {
+                job_id,
+                generation,
+                destination,
+                status,
+            } => self.set_queue_status(job_id, generation, destination, status, events),
             ImportEffect::ProcessQueued(request) => self.process_queued(request, events),
             ImportEffect::ResumeInterrupted { previous, request } => {
                 match self.resume_interrupted(previous, request, events) {
@@ -128,6 +187,31 @@ impl ImportRuntime {
             }
             ImportEffect::ScanHistory { destination } => {
                 self.scan_history_effect(destination, events)
+            }
+            ImportEffect::SetHistoryDisplayName {
+                destination,
+                job_id,
+                generation,
+                source_sha256,
+                display_name,
+            } => {
+                let root = Path::new(&destination);
+                let result = ArchiveStore::set_history_display_name(
+                    root,
+                    job_id,
+                    generation,
+                    &source_sha256,
+                    &display_name,
+                );
+                events.push_back(ImportEvent::HistoryDisplayNameUpdated {
+                    destination,
+                    job_id,
+                    generation,
+                    source_sha256,
+                    display_name,
+                    result,
+                });
+                Ok(())
             }
             ImportEffect::ResumeReplacementCleanup {
                 destination,

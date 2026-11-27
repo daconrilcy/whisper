@@ -22,9 +22,10 @@ pub(super) use catalog::{
 };
 #[cfg(test)]
 pub(super) use exports::install_publication_exports_with_copy_hook;
+pub(crate) use exports::persisted_file_identity;
 pub(super) use exports::{
     export_install_temporary_path, install_publication_exports, install_publication_exports_with,
-    persisted_file_identity,
+    verify_owned_export,
 };
 
 impl ArchiveStore {

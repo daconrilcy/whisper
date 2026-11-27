@@ -8,3 +8,7 @@ include!("tests/recovery_characterization.rs");
 include!("tests/cleanup_characterization.rs");
 #[cfg(windows)]
 mod cleanup_equivalence;
+#[cfg(windows)]
+mod incomplete_cleanup;
+#[cfg(windows)]
+mod rtc_shared_container;

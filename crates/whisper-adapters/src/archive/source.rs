@@ -24,6 +24,116 @@ impl ArchiveStore {
         request.source_samples = Some(source_samples);
         Ok(())
     }
+
+    /// Verifies a microphone capture's logical part-stream identity separately
+    /// from the bytes and file identity of its first WAV part.
+    pub(crate) fn verify_segmented_capture_source(
+        request: &ImportRequest,
+    ) -> Result<[u8; 32], String> {
+        if request.strategy
+            != whisper_core::parakeet_session::TranscriptionStrategy::BoundedWindowsV1
+        {
+            return Err("SourceProvenanceConflict: expected a segmented capture request".into());
+        }
+        let expected_sha = request.source_sha256.ok_or_else(|| {
+            "SourceProvenanceConflict: capture stream digest is absent".to_owned()
+        })?;
+        let expected_samples = request
+            .source_samples
+            .ok_or_else(|| "SourceProvenanceConflict: capture sample count is absent".to_owned())?;
+        Self::verify_segmented_capture_files(
+            Path::new(&request.source_path),
+            &hex(&expected_sha),
+            expected_samples,
+        )
+    }
+
+    pub(crate) fn is_segmented_capture_source(request: &ImportRequest) -> Result<bool, String> {
+        let source_path = Path::new(&request.source_path);
+        let is_unified_capture = request.strategy
+            == whisper_core::parakeet_session::TranscriptionStrategy::BoundedWindowsV1
+            && source_path
+                .file_name()
+                .is_some_and(|name| name == "source.wav")
+            && source_path
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == "parakeet-unified");
+        if !is_unified_capture {
+            return Ok(false);
+        }
+        Self::verify_segmented_capture_source(request)?;
+        Ok(true)
+    }
+
+    pub(crate) fn verify_segmented_capture_files(
+        source_path: &Path,
+        expected_stream_sha256: &str,
+        expected_samples: u64,
+    ) -> Result<[u8; 32], String> {
+        let generation_directory =
+            source_path.parent().and_then(Path::parent).ok_or_else(|| {
+                "SourceProvenanceConflict: capture source is outside its archive".to_owned()
+            })?;
+        let manifest_path = generation_directory.join("captured-source-parts.json");
+        let stored: CapturedSourceManifest =
+            serde_json::from_slice(&fs::read(&manifest_path).map_err(|error| {
+                format!("SourceProvenanceUnavailable: capture manifest: {error}")
+            })?)
+            .map_err(|error| format!("SourceProvenanceConflict: capture manifest: {error}"))?;
+        let source = crate::parakeet_audio::PcmPartStore::open(source_path);
+        let (stream_sha, samples, verified) = segmented_pcm_manifest(&source)?;
+        if expected_stream_sha256.len() != 64
+            || !expected_stream_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err("SourceProvenanceConflict: invalid capture stream digest".into());
+        }
+        let expected_sha: [u8; 32] = (0..32)
+            .map(|index| {
+                u8::from_str_radix(&expected_stream_sha256[index * 2..index * 2 + 2], 16).map_err(
+                    |error| format!("SourceProvenanceConflict: invalid stream digest: {error}"),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .try_into()
+            .map_err(|_| "SourceProvenanceConflict: invalid capture stream digest".to_owned())?;
+        if stored.version != 1
+            || stored.source_sha256 != hex(&expected_sha)
+            || stream_sha != expected_sha
+            || expected_samples != samples
+            || stored.source_samples != samples
+            || stored.index_sha256 != verified.index_sha256
+            || !captured_parts_match(&stored.parts, &verified.parts)
+            || !same_canonical_file(
+                Path::new(&stored.index_path),
+                Path::new(&verified.index_path),
+            )
+        {
+            return Err("SourceProvenanceConflict: captured PCM part stream changed".into());
+        }
+        sha256_file(source_path)
+    }
+}
+
+fn captured_parts_match(
+    stored: &[CapturedPartReference],
+    verified: &[CapturedPartReference],
+) -> bool {
+    stored.len() == verified.len()
+        && stored.iter().zip(verified).all(|(stored, verified)| {
+            stored.number == verified.number
+                && stored.start_sample == verified.start_sample
+                && stored.end_sample == verified.end_sample
+                && stored.sha256.eq_ignore_ascii_case(&verified.sha256)
+                && stored.bytes == verified.bytes
+                && same_canonical_file(Path::new(&stored.path), Path::new(&verified.path))
+        })
+}
+
+fn same_canonical_file(left: &Path, right: &Path) -> bool {
+    matches!((left.canonicalize(), right.canonicalize()), (Ok(left), Ok(right)) if left == right)
 }
 
 pub(super) fn segmented_pcm_manifest(

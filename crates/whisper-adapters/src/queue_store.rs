@@ -1,12 +1,21 @@
 use serde::{Deserialize, Serialize};
 use serde::{Deserializer, Serializer};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
-use whisper_core::{ComputeChoice, Generation, JobId, ports::ImportRequest};
+use whisper_core::{
+    ComputeChoice, Generation, JobId,
+    ports::{ImportQueueIntent, ImportRequest},
+};
+
+#[path = "queue_store/intents.rs"]
+mod intents;
+#[path = "queue_store/managed_copy.rs"]
+mod managed_copy;
+pub(crate) use managed_copy::CascadeManagedCopyHandles;
 
 const QUEUE_LEGACY_SCHEMA: u32 = 1;
 const QUEUE_UNIFIED_SCHEMA: u32 = 2;
@@ -21,7 +30,10 @@ fn queue_schema(request: &ImportRequest) -> u32 {
 }
 
 fn valid_queue_upsert(version: u32, entry: &QueueEntry) -> bool {
-    version == queue_schema(&entry.request) && entry.sequence > 0
+    version == queue_schema(&entry.request)
+        && entry.sequence > 0
+        && entry.intent.is_some() == entry.intent_order.is_some()
+        && entry.intent_order.is_none_or(|order| order > 0)
 }
 
 pub use whisper_core::ports::{ImportQueueEntry as QueueEntry, ImportQueueStatus as QueueStatus};
@@ -115,6 +127,8 @@ pub struct QueueStore {
     path: PathBuf,
     entries: BTreeMap<u64, QueueEntry>,
     next_sequence: u64,
+    next_intent_order: u64,
+    retired: HashSet<(JobId, Generation)>,
 }
 
 impl QueueStore {
@@ -176,9 +190,52 @@ impl QueueStore {
             path,
             entries: BTreeMap::new(),
             next_sequence: 1,
+            next_intent_order: 1,
+            retired: HashSet::new(),
         };
         store.replay()?;
         Ok(store)
+    }
+
+    pub(crate) fn open_and_reconcile_managed_copies(
+        destination: impl AsRef<Path>,
+    ) -> Result<Self, String> {
+        Self::open_and_reconcile(destination.as_ref())
+    }
+
+    pub(crate) fn open_and_reconcile_managed_copies_for_profile(
+        destination: impl AsRef<Path>,
+        registry_root: &Path,
+    ) -> Result<Self, String> {
+        managed_copy::open_and_reconcile(destination.as_ref(), Some(registry_root))
+    }
+
+    pub(crate) fn purge_managed_copy_for_cascade_locked(
+        destination: &Path,
+        job_id: JobId,
+        generation: Generation,
+        handles: &mut CascadeManagedCopyHandles,
+    ) -> Result<(), String> {
+        let root = managed_copy::verified_destination_for_cascade(destination)?;
+        managed_copy::purge_for_cascade_with_handles(&root, job_id, generation, handles)
+    }
+
+    pub(crate) fn preflight_managed_copy_for_cascade_locked(
+        destination: &Path,
+        job_id: JobId,
+        generation: Generation,
+    ) -> Result<CascadeManagedCopyHandles, String> {
+        let root = managed_copy::verified_destination_for_cascade(destination)?;
+        managed_copy::preflight_for_cascade(&root, job_id, generation)
+    }
+
+    pub(crate) fn verify_managed_copy_absent_for_cascade_locked(
+        destination: &Path,
+        job_id: JobId,
+        generation: Generation,
+    ) -> Result<(), String> {
+        let root = managed_copy::verified_destination_for_cascade(destination)?;
+        managed_copy::verify_absent_after_cascade(&root, job_id, generation)
     }
 
     pub fn entries(&self) -> Vec<QueueEntry> {
@@ -194,9 +251,8 @@ impl QueueStore {
         known_historical_turbo_path: &str,
     ) -> Result<ImportRequest, String> {
         let first = self
-            .entries
-            .first_key_value()
-            .map(|(_, entry)| (entry.request.job_id, entry.request.generation));
+            .oldest_intent()
+            .map(|entry| (entry.request.job_id, entry.request.generation));
         if first != Some((job_id, generation)) {
             return Err("InvalidInput: process queued jobs in FIFO order".into());
         }
@@ -205,10 +261,9 @@ impl QueueStore {
             .values()
             .find(|entry| entry.request.job_id == job_id && entry.request.generation == generation)
             .ok_or_else(|| "InvalidInput: queue entry no longer exists".to_owned())?;
-        if !matches!(
-            entry.status,
-            QueueStatus::Queued | QueueStatus::AwaitingChoice
-        ) {
+        if entry.status != QueueStatus::Waiting
+            || entry.intent != Some(ImportQueueIntent::Transcribe)
+        {
             return Err(
                 "InvalidInput: interrupted jobs require an explicit verified resume".into(),
             );
@@ -217,32 +272,69 @@ impl QueueStore {
     }
 
     pub fn enqueue(&mut self, request: ImportRequest) -> Result<QueueEntry, String> {
-        if request.source_sha256.is_none()
-            || request.source_samples.is_none_or(|samples| samples == 0)
-        {
-            return Err("InvalidInput: queue admission requires a verified source identity".into());
-        }
-        if self.entries.values().any(|entry| {
-            entry.request.job_id == request.job_id && entry.request.generation == request.generation
-        }) {
-            return Err("InvalidInput: job generation is already queued".into());
-        }
-        let sequence = self.next_sequence;
-        let next_sequence = sequence
-            .checked_add(1)
-            .ok_or_else(|| "StorageUnavailable: queue sequence exhausted".to_owned())?;
-        let entry = QueueEntry {
-            sequence,
-            request,
-            status: QueueStatus::Queued,
-        };
-        self.append(QueueRecord::Upsert {
-            version: queue_schema(&entry.request),
-            entry: Box::new(entry.clone()),
-        })?;
-        self.next_sequence = next_sequence;
-        self.entries.insert(sequence, entry.clone());
-        Ok(entry)
+        intents::enqueue_with_intent(self, request, None)
+    }
+
+    pub fn enqueue_with_intent(
+        &mut self,
+        request: ImportRequest,
+        intent: Option<ImportQueueIntent>,
+    ) -> Result<QueueEntry, String> {
+        intents::enqueue_with_intent(self, request, intent)
+    }
+
+    pub fn set_intent(
+        &mut self,
+        job_id: JobId,
+        generation: Generation,
+        intent: Option<ImportQueueIntent>,
+    ) -> Result<QueueEntry, String> {
+        intents::set_intent(self, job_id, generation, intent)
+    }
+
+    pub(crate) fn refuse_interrupted_resume(
+        &mut self,
+        job_id: JobId,
+        generation: Generation,
+        resumed_generation: Generation,
+    ) -> Result<Option<QueueEntry>, String> {
+        intents::refuse_interrupted_resume(self, job_id, generation, resumed_generation)
+    }
+
+    pub(crate) fn recover_interrupted_resume(
+        &mut self,
+        previous_job_id: JobId,
+        previous_generation: Generation,
+        request: ImportRequest,
+    ) -> Result<Option<QueueEntry>, String> {
+        intents::recover_interrupted_resume(self, previous_job_id, previous_generation, request)
+    }
+
+    pub(crate) fn set_intent_with_request(
+        &mut self,
+        request: &ImportRequest,
+        intent: ImportQueueIntent,
+    ) -> Result<QueueEntry, String> {
+        intents::set_intent_with_request(
+            self,
+            request.job_id,
+            request.generation,
+            Some(intent),
+            Some(request),
+        )
+    }
+
+    pub fn cancel(&mut self, job_id: JobId, generation: Generation) -> Result<QueueEntry, String> {
+        intents::cancel(self, job_id, generation)
+    }
+
+    pub fn recover_status(
+        &mut self,
+        job_id: JobId,
+        generation: Generation,
+        status: QueueStatus,
+    ) -> Result<QueueEntry, String> {
+        intents::recover_status(self, job_id, generation, status)
     }
 
     pub fn set_status(
@@ -257,13 +349,15 @@ impl QueueStore {
             .find(|entry| entry.request.job_id == job_id && entry.request.generation == generation)
             .cloned()
             .ok_or_else(|| "InvalidInput: queued job was not found".to_owned())?;
+        if matches!(
+            status,
+            QueueStatus::Published | QueueStatus::Cancelled | QueueStatus::Failed
+        ) {
+            entry.intent = None;
+            entry.intent_order = None;
+        }
         entry.status = status;
-        self.append(QueueRecord::Upsert {
-            version: queue_schema(&entry.request),
-            entry: Box::new(entry.clone()),
-        })?;
-        self.entries.insert(entry.sequence, entry.clone());
-        Ok(entry)
+        self.persist_entry(entry)
     }
 
     /// Changes only the calculation choice of a still-pending durable entry.
@@ -283,19 +377,17 @@ impl QueueStore {
             })
             .cloned()
             .ok_or_else(|| "InvalidInput: queued job was not found".to_owned())?;
-        if !matches!(
-            entry.status,
-            QueueStatus::Queued | QueueStatus::AwaitingChoice
-        ) {
+        if entry.status != QueueStatus::Waiting
+            || entry.intent != Some(ImportQueueIntent::Transcribe)
+        {
             return Err("InvalidInput: calculation can change only before processing".into());
         }
         if entry.request != *expected {
             return Err("SourceChanged: queued request identity changed before processing".into());
         }
         if self
-            .entries
-            .first_key_value()
-            .map(|(_, first)| (first.request.job_id, first.request.generation))
+            .oldest_intent()
+            .map(|first| (first.request.job_id, first.request.generation))
             != Some((expected.job_id, expected.generation))
         {
             return Err("InvalidInput: process queued jobs in FIFO order".into());
@@ -331,6 +423,10 @@ impl QueueStore {
             .ok_or_else(|| "InvalidInput: interrupted queue entry was not found".to_owned())?;
         entry.request = request;
         entry.status = QueueStatus::Running;
+        entry.intent = Some(ImportQueueIntent::Transcribe);
+        if entry.intent_order.is_none() {
+            entry.intent_order = Some(self.allocate_intent_order()?);
+        }
         self.append(QueueRecord::Upsert {
             version: queue_schema(&entry.request),
             entry: Box::new(entry.clone()),
@@ -353,16 +449,20 @@ impl QueueStore {
                     && entry.request.generation == previous_generation
             })
             .ok_or_else(|| "InvalidInput: interrupted queue entry was not found".to_owned())?;
-        if entry.status != QueueStatus::Interrupted
+        let explicitly_confirmed = entry.status == QueueStatus::Waiting
+            && entry.intent
+                == Some(ImportQueueIntent::ResumeInterrupted {
+                    generation: request.generation,
+                });
+        if (entry.status != QueueStatus::Interrupted && !explicitly_confirmed)
             || request.job_id != previous_job_id
             || previous_generation.next() != Some(request.generation)
         {
             return Err("InvalidInput: interrupted queue identity cannot be resumed".into());
         }
         if self
-            .entries
-            .first_key_value()
-            .map(|(_, first)| (first.request.job_id, first.request.generation))
+            .oldest_resume_intent()
+            .map(|first| (first.request.job_id, first.request.generation))
             != Some((previous_job_id, previous_generation))
         {
             return Err("InvalidInput: resume queued jobs in FIFO order".into());
@@ -489,6 +589,7 @@ impl QueueStore {
             generation,
         })?;
         self.entries.remove(&sequence);
+        self.retired.insert((job_id, generation));
         if status != QueueStatus::Running
             && let Some(destination) = self.path.parent().and_then(Path::parent)
         {
@@ -499,6 +600,60 @@ impl QueueStore {
             )?;
         }
         Ok(())
+    }
+
+    pub(crate) fn compact_after_cascade_removal(
+        destination: &Path,
+        job_id: JobId,
+        generation: Generation,
+    ) -> Result<(), String> {
+        let root = managed_copy::verified_destination_for_cascade(destination)?;
+        let _lock = crate::archive::ArchiveStore::lock_publications(&root)?;
+        Self::compact_after_cascade_removal_locked(&root, job_id, generation)
+    }
+
+    pub(crate) fn compact_after_cascade_removal_locked(
+        destination: &Path,
+        job_id: JobId,
+        generation: Generation,
+    ) -> Result<(), String> {
+        let root = managed_copy::verified_destination_for_cascade(destination)?;
+        let store = Self::open(&root)?;
+        if store
+            .entries
+            .values()
+            .any(|entry| entry.request.job_id == job_id && entry.request.generation == generation)
+        {
+            return Err("Busy: la référence est encore présente dans la file".into());
+        }
+        let mut bytes = Vec::new();
+        for entry in store.entries.values() {
+            serde_json::to_writer(
+                &mut bytes,
+                &QueueRecord::Upsert {
+                    version: queue_schema(&entry.request),
+                    entry: Box::new(entry.clone()),
+                },
+            )
+            .map_err(|error| format!("StorageUnavailable: compacter la file: {error}"))?;
+            bytes.push(b'\n');
+        }
+        for (retired_job, retired_generation) in &store.retired {
+            if *retired_job == job_id && *retired_generation == generation {
+                continue;
+            }
+            serde_json::to_writer(
+                &mut bytes,
+                &QueueRecord::Remove {
+                    version: QUEUE_UNIFIED_SCHEMA,
+                    job_id: *retired_job,
+                    generation: *retired_generation,
+                },
+            )
+            .map_err(|error| format!("StorageUnavailable: préserver tombstone de file: {error}"))?;
+            bytes.push(b'\n');
+        }
+        crate::archive::ArchiveStore::replace_cascade_metadata(&store.path, &bytes)
     }
 
     fn append(&self, record: QueueRecord) -> Result<(), String> {
@@ -535,6 +690,10 @@ impl QueueStore {
             match record {
                 QueueRecord::Upsert { version, entry } if valid_queue_upsert(version, &entry) => {
                     self.next_sequence = self.next_sequence.max(entry.sequence.saturating_add(1));
+                    if let Some(order) = entry.intent_order {
+                        self.next_intent_order =
+                            self.next_intent_order.max(order.saturating_add(1));
+                    }
                     self.entries.insert(entry.sequence, *entry);
                 }
                 QueueRecord::Remove {
@@ -542,6 +701,7 @@ impl QueueStore {
                     job_id,
                     generation,
                 } if version == QUEUE_LEGACY_SCHEMA || version == QUEUE_UNIFIED_SCHEMA => {
+                    self.retired.insert((job_id, generation));
                     self.entries.retain(|_, entry| {
                         entry.request.job_id != job_id || entry.request.generation != generation
                     });
@@ -595,211 +755,6 @@ fn repair_uncommitted_tail(file: &mut File) -> Result<(), String> {
         .and_then(|()| file.sync_all())
         .map_err(|e| format!("StorageUnavailable: queue tail repair failed: {e}"))
 }
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use whisper_core::{JobConfig, ports::ImportRequest};
-
-    fn root() -> PathBuf {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock")
-            .as_nanos();
-        std::env::temp_dir()
-            .join("r10-queue-store-tests")
-            .join(format!("{}-{nonce}", std::process::id()))
-    }
-
-    fn request(job_id: u128, destination: &Path) -> ImportRequest {
-        ImportRequest {
-            strategy: whisper_core::parakeet_session::TranscriptionStrategy::LegacyV1,
-            job_id: JobId(job_id),
-            generation: Generation::first(),
-            source_path: format!("source-{job_id}.wav"),
-            source_sha256: Some([job_id as u8; 32]),
-            source_samples: Some(16_000),
-            model_path: "parakeet.gguf".into(),
-            model_sha256: [9; 32],
-            destination: destination.to_string_lossy().into_owned(),
-            config: JobConfig {
-                language: whisper_core::LanguageChoice::Manual("fr".into()),
-                compute: ComputeChoice::Gpu,
-            },
-        }
-    }
-
-    #[test]
-    fn pending_compute_change_persists_only_the_choice_and_keeps_fifo() {
-        let root = root();
-        let mut queue = QueueStore::open(&root).unwrap();
-        let first = request(1, &root);
-        let second = request(2, &root);
-        let first_entry = queue.enqueue(first.clone()).unwrap();
-        queue.enqueue(second.clone()).unwrap();
-
-        let changed = queue
-            .set_pending_compute(&first, ComputeChoice::Cpu)
-            .unwrap();
-
-        let mut expected = first;
-        expected.config.compute = ComputeChoice::Cpu;
-        assert_eq!(changed.request, expected);
-        assert_eq!(changed.sequence, first_entry.sequence);
-        assert_eq!(
-            queue
-                .entries()
-                .iter()
-                .map(|entry| entry.request.job_id)
-                .collect::<Vec<_>>(),
-            [JobId(1), JobId(2)]
-        );
-        let reopened = QueueStore::open(&root).unwrap();
-        assert_eq!(reopened.entries()[0].request, expected);
-        assert_eq!(reopened.entries()[1].request, second);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn pending_compute_change_rejects_identity_or_status_changes() {
-        let root = root();
-        let mut queue = QueueStore::open(&root).unwrap();
-        let first = request(3, &root);
-        queue.enqueue(first.clone()).unwrap();
-
-        let mut altered = first.clone();
-        altered.source_path.push_str("-changed");
-        assert!(
-            queue
-                .set_pending_compute(&altered, ComputeChoice::Cpu)
-                .is_err()
-        );
-        assert_eq!(queue.entries()[0].request, first);
-
-        queue
-            .set_status(first.job_id, first.generation, QueueStatus::Interrupted)
-            .unwrap();
-        assert!(
-            queue
-                .set_pending_compute(&first, ComputeChoice::Cpu)
-                .unwrap_err()
-                .contains("only before processing")
-        );
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn pending_compute_change_cannot_skip_the_fifo_head() {
-        let root = root();
-        let mut queue = QueueStore::open(&root).unwrap();
-        let first = request(4, &root);
-        let second = request(5, &root);
-        queue.enqueue(first.clone()).unwrap();
-        queue.enqueue(second.clone()).unwrap();
-
-        assert!(
-            queue
-                .set_pending_compute(&second, ComputeChoice::Cpu)
-                .unwrap_err()
-                .contains("FIFO order")
-        );
-        assert_eq!(queue.entries()[1].request, second);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn recovery_inspection_is_read_only_for_missing_and_corrupt_queues() {
-        let destination = root();
-        assert_eq!(QueueStore::inspect_read_only(&destination).unwrap(), []);
-        assert!(!destination.join("transcriptions").exists());
-
-        let queue_path = destination.join("transcriptions/queue.jsonl");
-        std::fs::create_dir_all(queue_path.parent().unwrap()).unwrap();
-        let corrupt = b"{\"op\":\"upsert\",\"version\":1";
-        std::fs::write(&queue_path, corrupt).unwrap();
-        let before = std::fs::metadata(&queue_path).unwrap().modified().unwrap();
-        assert!(
-            QueueStore::inspect_read_only(&destination)
-                .unwrap_err()
-                .contains("StorageCorrupt: queue inspection")
-        );
-        assert_eq!(std::fs::read(&queue_path).unwrap(), corrupt);
-        assert_eq!(
-            std::fs::metadata(&queue_path).unwrap().modified().unwrap(),
-            before
-        );
-        std::fs::remove_dir_all(destination).unwrap();
-    }
-
-    #[test]
-    fn unified_queue_schema_round_trips_strategy_and_rejects_legacy_schema_mismatch() {
-        let destination = root();
-        let mut queue = QueueStore::open(&destination).unwrap();
-        let mut request = request(88, &destination);
-        request.strategy = whisper_core::parakeet_session::TranscriptionStrategy::BoundedWindowsV1;
-        queue.enqueue(request.clone()).unwrap();
-        let journal =
-            std::fs::read_to_string(destination.join("transcriptions/queue.jsonl")).unwrap();
-        let record: serde_json::Value =
-            serde_json::from_str(journal.lines().next().unwrap()).unwrap();
-        assert_eq!(record["version"], 2);
-        let mut reopened = QueueStore::open(&destination).unwrap();
-        assert_eq!(reopened.entries()[0].request.strategy, request.strategy);
-        reopened
-            .set_status(request.job_id, request.generation, QueueStatus::Interrupted)
-            .unwrap();
-        let mut substituted = request.clone();
-        substituted.generation = request.generation.next().unwrap();
-        substituted.strategy = whisper_core::parakeet_session::TranscriptionStrategy::LegacyV1;
-        assert!(
-            reopened
-                .validate_resume(request.job_id, request.generation, &substituted)
-                .is_err()
-        );
-
-        let mut invalid = record;
-        invalid["version"] = serde_json::Value::from(1);
-        std::fs::write(
-            destination.join("transcriptions/queue.jsonl"),
-            format!("{}\n", serde_json::to_string(&invalid).unwrap()),
-        )
-        .unwrap();
-        assert!(
-            QueueStore::open(&destination)
-                .err()
-                .unwrap()
-                .contains("unsupported queue record")
-        );
-        std::fs::remove_dir_all(destination).unwrap();
-    }
-
-    #[test]
-    fn historical_queue_json_without_strategy_reads_as_legacy_without_rewriting() {
-        let destination = root();
-        let path = destination.join("transcriptions/queue.jsonl");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut legacy = serde_json::to_value(QueueRecord::Upsert {
-            version: QUEUE_LEGACY_SCHEMA,
-            entry: Box::new(QueueEntry {
-                sequence: 1,
-                request: request(89, &destination),
-                status: QueueStatus::Queued,
-            }),
-        })
-        .unwrap();
-        legacy["entry"]["request"]
-            .as_object_mut()
-            .unwrap()
-            .remove("strategy");
-        let bytes = format!("{}\n", serde_json::to_string(&legacy).unwrap());
-        std::fs::write(&path, &bytes).unwrap();
-
-        let entries = QueueStore::inspect_read_only(&destination).unwrap();
-        assert_eq!(
-            entries[0].request.strategy,
-            whisper_core::parakeet_session::TranscriptionStrategy::LegacyV1
-        );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
-        std::fs::remove_dir_all(destination).unwrap();
-    }
-}
+#[path = "queue_store/tests.rs"]
+mod tests;

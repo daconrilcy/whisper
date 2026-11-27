@@ -9,7 +9,9 @@ pub enum ModelPreferenceCommand {
 pub enum ModelPreferenceEvent {
     Initialized {
         model: Option<ModelId>,
+        model_origin: whisper_core::path_settings::PreferenceOrigin,
         startup_compute: whisper_core::path_settings::StartupComputePreference,
+        compute_origin: whisper_core::path_settings::PreferenceOrigin,
         notice: Option<String>,
     },
     Saved {
@@ -22,6 +24,34 @@ pub struct ModelSelectionRuntime {
     pub catalog: Receiver<CatalogSnapshot>,
     pub preference_events: Receiver<ModelPreferenceEvent>,
     pub preference_commands: ModelPreferenceCommandSender,
+    pub routes: Option<ModelRouteAvailability>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ModelRouteAvailability {
+    pub turbo_cpu: bool,
+    pub turbo_gpu: bool,
+    pub parakeet_cpu: bool,
+    pub parakeet_gpu: bool,
+}
+
+impl ModelRouteAvailability {
+    pub fn has_worker(self, model: ModelId, backend: whisper_core::model_catalog::Backend) -> bool {
+        match (model, backend) {
+            (ModelId::WhisperLargeV3Turbo, whisper_core::model_catalog::Backend::Cpu) => {
+                self.turbo_cpu
+            }
+            (ModelId::WhisperLargeV3Turbo, whisper_core::model_catalog::Backend::Gpu) => {
+                self.turbo_gpu
+            }
+            (ModelId::ParakeetTdt06BV3, whisper_core::model_catalog::Backend::Cpu) => {
+                self.parakeet_cpu
+            }
+            (ModelId::ParakeetTdt06BV3, whisper_core::model_catalog::Backend::Gpu) => {
+                self.parakeet_gpu
+            }
+        }
+    }
 }
 
 impl ModelSelectionRuntime {

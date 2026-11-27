@@ -44,6 +44,7 @@ impl<P: ImportIoPort> ImportApplication<P> {
             capture_diagnostic: None,
             requested_compute: None,
             effective_backend: None,
+            effective_gpu_identity: None,
             automatic_final: None,
             automatic_final_identity: None,
         });
@@ -91,6 +92,16 @@ impl<P: ImportIoPort> ImportApplication<P> {
                 session_id,
                 backend,
             } => {
+                let candidate = self
+                    .gpu_candidates
+                    .remove(&(*job_id, generation.get()))
+                    .flatten()
+                    .filter(|candidate| {
+                        backend
+                            .strip_prefix("CUDA")
+                            .and_then(|ordinal| ordinal.parse::<u32>().ok())
+                            == Some(candidate.cuda_ordinal)
+                    });
                 if let Some(capture) =
                     self.find_parakeet_capture_mut(*job_id, *generation, *session_id)
                     && matches!(
@@ -99,6 +110,7 @@ impl<P: ImportIoPort> ImportApplication<P> {
                     )
                 {
                     capture.effective_backend = Some(backend.clone());
+                    capture.effective_gpu_identity = candidate;
                 }
             }
             _ => unreachable!("capture event group already selected"),
@@ -246,6 +258,7 @@ impl<P: ImportIoPort> ImportApplication<P> {
                 diagnostic,
                 automatic_final,
             } => {
+                self.gpu_candidates.remove(&(*job_id, generation.get()));
                 let identity = ParakeetCaptureIdentity {
                     job_id: *job_id,
                     generation: *generation,
@@ -380,6 +393,7 @@ impl<P: ImportIoPort> ImportApplication<P> {
                 generation,
                 message,
             } => {
+                self.gpu_candidates.remove(&(*job_id, generation.get()));
                 let identity = CommandIdentity {
                     job_id: *job_id,
                     generation: *generation,
@@ -434,6 +448,7 @@ impl<P: ImportIoPort> ImportApplication<P> {
                         capture_diagnostic: Some(message.clone()),
                         requested_compute: Some(requested_compute),
                         effective_backend: None,
+                        effective_gpu_identity: None,
                         automatic_final: None,
                         automatic_final_identity: None,
                     });
@@ -447,6 +462,7 @@ impl<P: ImportIoPort> ImportApplication<P> {
     fn track_capture_stopped(&mut self, event: &ImportEvent) {
         match event {
             ImportEvent::Stopped { job_id, generation } => {
+                self.gpu_candidates.remove(&(*job_id, generation.get()));
                 if self.active_live_compute.is_some_and(|(identity, _)| {
                     identity
                         == (CommandIdentity {

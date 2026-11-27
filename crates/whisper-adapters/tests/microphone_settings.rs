@@ -15,6 +15,7 @@ fn microphone_id_is_kept_in_the_same_settings_snapshot() {
     let settings = StoredPaths {
         version: 2,
         audio_directory: Some("C:\\Audio".into()),
+        audio_initial_directory: Some("C:\\AudioInitial".into()),
         model_path: "C:\\Model.bin".into(),
         destination: "C:\\Output".into(),
         microphone_id: Some("wasapi:{device-one}".into()),

@@ -1032,7 +1032,12 @@ fn parakeet_pending_queue_resumes_only_the_same_model_source_and_prefix() {
     drop(archive);
 
     let mut queue = QueueStore::open(&destination).unwrap();
-    queue.enqueue(prepared.clone()).unwrap();
+    queue
+        .enqueue_with_intent(
+            prepared.clone(),
+            Some(whisper_core::ports::ImportQueueIntent::Transcribe),
+        )
+        .unwrap();
     queue
         .set_status(
             prepared.job_id,

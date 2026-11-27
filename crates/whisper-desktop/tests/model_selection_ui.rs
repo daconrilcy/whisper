@@ -281,6 +281,31 @@ fn same_value_cpu_click_blocks_late_saved_auto_preference() {
 }
 
 #[test]
+fn explicit_cpu_and_gpu_preferences_restore_while_legacy_follow_probe_is_untouched() {
+    for (preference, expected) in [
+        (StartupComputePreference::Cpu, ComputeChoice::Cpu),
+        (StartupComputePreference::Gpu, ComputeChoice::Gpu),
+        (StartupComputePreference::Auto, ComputeChoice::Auto),
+    ] {
+        let mut compute = ComputeChoice::Cpu;
+        let mut touched = false;
+        apply_startup_preference(&mut compute, &mut touched, preference);
+        assert_eq!(compute, expected);
+        assert!(touched);
+    }
+
+    let mut compute = ComputeChoice::Gpu;
+    let mut touched = false;
+    apply_startup_preference(
+        &mut compute,
+        &mut touched,
+        StartupComputePreference::FollowProbe,
+    );
+    assert_eq!(compute, ComputeChoice::Gpu);
+    assert!(!touched);
+}
+
+#[test]
 fn preference_mailbox_is_bounded_and_keeps_the_latest_choice_per_field() {
     let (sender, receiver) = model_preference_command_channel();
     for model in [ModelId::ParakeetTdt06BV3, ModelId::WhisperLargeV3Turbo] {

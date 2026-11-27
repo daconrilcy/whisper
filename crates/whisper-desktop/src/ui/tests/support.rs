@@ -122,13 +122,13 @@ impl Application for MicrophoneCycleApplication {
                     dropped_updates: 0,
                     pre_gain: vec![
                         whisper_core::microphone_level::SpectrumBin::MilliDb(-50_000);
-                        1025
+                        64
                     ],
                     post_gain_limiter: vec![
                         whisper_core::microphone_level::SpectrumBin::MilliDb(
                             -48_000
                         );
-                        1025
+                        64
                     ],
                 };
                 self.events.borrow_mut().extend([
@@ -322,8 +322,8 @@ fn run_ui_frame_with_discard(
             let egui::Shape::Rect(rect) = &clipped.shape else {
                 return None;
             };
-            (rect.fill == egui::Color32::from_gray(18)
-                && rect.rect.height() == 116.0
+            (rect.fill == egui::Color32::from_rgb(58, 77, 105)
+                && rect.rect.height() == 26.0
                 && rect
                     .rect
                     .intersect(clipped.clip_rect)

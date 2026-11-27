@@ -21,19 +21,21 @@ use whisper_core::{
 };
 
 mod controller;
+mod history_open;
 mod preferences;
 #[cfg(test)]
-use controller::{command_compute_choice, gpu_selection_identity, import_enqueue_enabled};
 use controller::{
-    live_log_session, manual_stop_available, queued_request_for_compute, record_first_render,
-    unix_time_ms,
+    command_compute_choice, gpu_selection_identity, import_enqueue_enabled,
+    queued_request_for_compute,
 };
+use controller::{live_log_session, manual_stop_available, record_first_render, unix_time_ms};
+use history_open::{HistoryOpenTarget, HistoryOpenWorker};
 mod view;
 pub use preferences::{
     CatalogInspectionNeed, CatalogInspectionReceiver, CatalogInspectionSender,
     ModelPreferenceCommand, ModelPreferenceCommandReceiver, ModelPreferenceCommandSender,
-    ModelPreferenceEvent, ModelSelectionRuntime, PreferenceChannelError, SelectionWidgetState,
-    catalog_inspection_channel, model_preference_command_channel,
+    ModelPreferenceEvent, ModelRouteAvailability, ModelSelectionRuntime, PreferenceChannelError,
+    SelectionWidgetState, catalog_inspection_channel, model_preference_command_channel,
 };
 #[cfg(test)]
 #[path = "tests/catalog_fixture.rs"]
@@ -46,6 +48,27 @@ const IMPORT_CPU_MVP: bool = true;
 static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
 static NEXT_IMPORT_JOB_ID: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(test)]
+#[derive(Default)]
+struct TestUiControls {
+    microphone_test_button_rect: Option<egui::Rect>,
+    microphone_saturation_badge_rect: Option<egui::Rect>,
+    live_stop_button_rect: Option<egui::Rect>,
+    live_start_button_rect: Option<egui::Rect>,
+    live_start_button_enabled: Option<bool>,
+    microphone_gain_slider_enabled: Option<bool>,
+    interrupted_queue_cancel_rect: Option<egui::Rect>,
+    transcribe_button_rect: Option<egui::Rect>,
+    import_only_button_rect: Option<egui::Rect>,
+    audio_source_field_rect: Option<egui::Rect>,
+    advanced_settings_button_rect: Option<egui::Rect>,
+    main_header_rect: Option<egui::Rect>,
+    import_actions_rect: Option<egui::Rect>,
+    microphone_controls_rect: Option<egui::Rect>,
+    advanced_settings_visible: bool,
+    queue_process_button_rects: Vec<(JobId, egui::Rect, bool)>,
+    queue_cancel_button_rects: Vec<(JobId, egui::Rect)>,
+}
 type UnifiedAudioRequestKey = (
     JobId,
     Generation,
@@ -60,21 +83,38 @@ pub struct DesktopApp<A> {
     application: AppFacade<A>,
     view: AppView,
     paths: PathSettingsApp,
+    #[cfg(windows)]
+    audio_drop_target: whisper_adapters::windows_audio_drop::AudioDropTarget,
+    #[cfg(windows)]
+    audio_drop_bounds: Option<whisper_adapters::windows_audio_drop::AudioDropBounds>,
+    folder_opener: Option<Arc<dyn whisper_core::ports::FolderOpenerPort>>,
+    history_open_worker: Option<HistoryOpenWorker>,
     microphones: MicrophoneSettings,
     path_notice: Option<String>,
     microphone_notice: Option<String>,
     auto_stop_enabled: bool,
     auto_stop_minutes: u64,
+    advanced_settings_open: bool,
     compute_choice: ComputeChoice,
     unified_candidate_enabled: bool,
     compute_choice_touched: bool,
     startup_preferences_loaded: bool,
+    startup_compute_follows_probe: bool,
+    automatic_model_selection: bool,
     startup_message: Option<String>,
     gpu_probe: Option<Receiver<Result<(), String>>>,
+    gpu_worker_probe_result: Option<bool>,
     gpu_inventory: Option<GpuInventoryApp>,
+    gpu_launch_proofs: std::collections::HashMap<
+        (JobId, Generation),
+        (whisper_core::gpu_inventory::GpuRuntimeIdentity, String),
+    >,
+    failed_queue_removals: std::collections::HashSet<(JobId, Generation)>,
+    cascade_dialog_dismissed: bool,
     quit_pending: bool,
     active_identity: Option<(JobId, Generation)>,
     scanned_destination: Option<String>,
+    queue_scanned_destination: Option<String>,
     observed_job_state: Option<JobState>,
     resume_confirmation: Option<(JobId, Generation)>,
     live_request: Option<LiveRequest>,
@@ -88,6 +128,7 @@ pub struct DesktopApp<A> {
     preference_events: Option<Receiver<ModelPreferenceEvent>>,
     preference_commands: Option<ModelPreferenceCommandSender>,
     inspection_requests: Option<CatalogInspectionSender>,
+    route_availability: Option<ModelRouteAvailability>,
     catalog: Option<CatalogSnapshot>,
     projection: Option<EngineProjection>,
     selection: SelectionWidgetState,
@@ -105,6 +146,8 @@ pub struct DesktopApp<A> {
     confirmed_live_default_identity: Option<String>,
     last_unified_document_request: Option<(JobId, Generation, u64, u64)>,
     last_unified_audio_request: Option<UnifiedAudioRequestKey>,
+    #[cfg(test)]
+    test_ui: TestUiControls,
     unified_wait_tracking: std::collections::HashMap<
         (JobId, Generation),
         (
@@ -114,18 +157,6 @@ pub struct DesktopApp<A> {
             std::time::Instant,
         ),
     >,
-    #[cfg(test)]
-    microphone_test_button_rect: Option<egui::Rect>,
-    #[cfg(test)]
-    microphone_saturation_badge_rect: Option<egui::Rect>,
-    #[cfg(test)]
-    live_stop_button_rect: Option<egui::Rect>,
-    #[cfg(test)]
-    live_start_button_rect: Option<egui::Rect>,
-    #[cfg(test)]
-    live_start_button_enabled: Option<bool>,
-    #[cfg(test)]
-    microphone_gain_slider_enabled: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -170,6 +201,23 @@ impl<A: Application> DesktopApp<A> {
 
     pub fn with_gpu_probe(mut self, gpu_probe: Receiver<Result<(), String>>) -> Self {
         self.gpu_probe = Some(gpu_probe);
+        self.gpu_worker_probe_result = None;
+        self
+    }
+
+    pub fn with_folder_opener(
+        mut self,
+        folder_opener: Box<dyn whisper_core::ports::FolderOpenerPort>,
+    ) -> Self {
+        let folder_opener: Arc<dyn whisper_core::ports::FolderOpenerPort> = folder_opener.into();
+        self.history_open_worker = match HistoryOpenWorker::new(Arc::clone(&folder_opener)) {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                self.path_notice = Some(format!("Ouverture asynchrone indisponible : {error}"));
+                None
+            }
+        };
+        self.folder_opener = Some(folder_opener);
         self
     }
 
@@ -198,27 +246,59 @@ impl<A: Application> DesktopApp<A> {
         let mut microphones =
             MicrophoneSettings::new(microphone_port, paths.microphone_preference());
         let microphone_notice = microphones.take_notice();
+        Self::build_with_microphone_settings(
+            application,
+            compute_choice,
+            startup_message,
+            paths,
+            microphones,
+            microphone_notice,
+        )
+    }
+
+    fn build_with_microphone_settings(
+        application: A,
+        compute_choice: ComputeChoice,
+        startup_message: Option<String>,
+        paths: PathSettingsApp,
+        microphones: MicrophoneSettings,
+        microphone_notice: Option<String>,
+    ) -> Self {
         let application = AppFacade::new(application);
         let view = application.view();
         let app = Self {
             application,
             view,
             paths,
+            #[cfg(windows)]
+            audio_drop_target: whisper_adapters::windows_audio_drop::AudioDropTarget::new(),
+            #[cfg(windows)]
+            audio_drop_bounds: None,
             microphones,
             path_notice: None,
             microphone_notice,
+            folder_opener: None,
+            history_open_worker: None,
             auto_stop_enabled: false,
             auto_stop_minutes: 120,
+            advanced_settings_open: false,
             compute_choice,
             unified_candidate_enabled: false,
             compute_choice_touched: false,
             startup_preferences_loaded: true,
+            startup_compute_follows_probe: false,
+            automatic_model_selection: false,
             startup_message,
             gpu_probe: None,
+            gpu_worker_probe_result: None,
             gpu_inventory: None,
+            gpu_launch_proofs: std::collections::HashMap::new(),
+            failed_queue_removals: std::collections::HashSet::new(),
+            cascade_dialog_dismissed: false,
             quit_pending: false,
             active_identity: None,
             scanned_destination: None,
+            queue_scanned_destination: None,
             observed_job_state: None,
             resume_confirmation: None,
             live_request: None,
@@ -232,6 +312,7 @@ impl<A: Application> DesktopApp<A> {
             preference_events: None,
             preference_commands: None,
             inspection_requests: None,
+            route_availability: None,
             catalog: None,
             projection: None,
             selection: SelectionWidgetState {
@@ -252,19 +333,9 @@ impl<A: Application> DesktopApp<A> {
             confirmed_live_default_identity: None,
             last_unified_document_request: None,
             last_unified_audio_request: None,
+            #[cfg(test)]
+            test_ui: TestUiControls::default(),
             unified_wait_tracking: std::collections::HashMap::new(),
-            #[cfg(test)]
-            microphone_test_button_rect: None,
-            #[cfg(test)]
-            microphone_saturation_badge_rect: None,
-            #[cfg(test)]
-            live_stop_button_rect: None,
-            #[cfg(test)]
-            live_start_button_rect: None,
-            #[cfg(test)]
-            live_start_button_enabled: None,
-            #[cfg(test)]
-            microphone_gain_slider_enabled: None,
         };
         #[cfg(test)]
         {
@@ -280,6 +351,7 @@ impl<A: Application> DesktopApp<A> {
 
     pub fn with_model_selection_runtime(mut self, runtime: ModelSelectionRuntime) -> Self {
         self.inspection_requests = runtime.inspection_requests();
+        self.route_availability = runtime.routes;
         self.catalog = None;
         self.projection = None;
         self.catalog_receiver = Some(runtime.catalog);

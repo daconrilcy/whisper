@@ -2,6 +2,7 @@ use super::*;
 
 #[cfg(test)]
 mod controlled_unified;
+mod source_audio;
 mod worker_start;
 
 type ControlledUnifiedDocument = (
@@ -59,6 +60,10 @@ impl ImportRuntime {
         );
         self.ensure_source_binding(&mut request)
             .map_err(|error| (id.0, id.1, error))?;
+        if let Some(registry_root) = self.snapshot_registry_root.clone() {
+            self.record_source_admission(&registry_root, &request)
+                .map_err(|error| (id.0, id.1, error))?;
+        }
         #[cfg(feature = "native-tests")]
         drop(_source_binding_phase);
         crate::archive::assert_campaign_archive(Path::new(&request.destination))
@@ -369,11 +374,6 @@ impl ImportRuntime {
                 generation,
                 result,
             });
-        }
-        if let Ok(mut queue) = crate::queue_store::QueueStore::open(&root)
-            && queue.remove(job, generation).is_ok()
-        {
-            events.push_back(ImportEvent::Queue(queue.entries()));
         }
         Ok(root)
     }
@@ -852,7 +852,7 @@ impl ImportRuntime {
         destination: String,
         events: &mut VecDeque<ImportEvent>,
     ) -> Result<(), (JobId, Generation, String)> {
-        let root = PathBuf::from(destination);
+        let root = PathBuf::from(&destination);
         let reconciliation = ArchiveStore::reconcile_publications(&root);
         let mut history = scan_archive_history(&root);
         if let Err(error) = reconciliation {
@@ -861,11 +861,19 @@ impl ImportRuntime {
                 generation: Generation::first(),
                 complete: false,
                 source_sha256: String::new(),
+                source_path: None,
+                text_path: None,
+                display_name: None,
+                first_sentence_preview: None,
+                output_directory: None,
                 diagnostic: Some(error),
                 live_recovery: None,
             });
         }
-        events.push_back(ImportEvent::History(history));
+        events.push_back(ImportEvent::HistoryScanCompleted {
+            destination: destination.clone(),
+            history,
+        });
         match ArchiveStore::replacement_cleanups(&root) {
             Ok(cleanups) => events.push_back(ImportEvent::ReplacementCleanups(cleanups)),
             Err(error) => events.push_back(ImportEvent::ReplacementCleanups(vec![
@@ -891,7 +899,7 @@ impl ImportRuntime {
         generation: Generation,
         events: &mut VecDeque<ImportEvent>,
     ) -> Result<(), (JobId, Generation, String)> {
-        let root = PathBuf::from(destination);
+        let root = PathBuf::from(&destination);
         let resolution = ArchiveStore::resolve_import_publication(&root, job_id, generation);
         let mut history = scan_archive_history(&root);
         if let Err(error) = resolution
@@ -901,7 +909,10 @@ impl ImportRuntime {
         {
             item.diagnostic = Some(error);
         }
-        events.push_back(ImportEvent::History(history));
+        events.push_back(ImportEvent::HistoryForDestination {
+            destination: destination.clone(),
+            history,
+        });
         Ok(())
     }
     pub(in crate::worker_ipc) fn resolve_live_publication_effect(
@@ -909,8 +920,28 @@ impl ImportRuntime {
         request: LiveRequest,
         events: &mut VecDeque<ImportEvent>,
     ) -> Result<(), (JobId, Generation, String)> {
-        let root = PathBuf::from(&request.destination);
-        let resolution = ArchiveStore::resolve_live_publication(&root, &request);
+        let destination = request.destination.clone();
+        let root = PathBuf::from(&destination);
+        let registry_root = self.snapshot_registry_root.clone();
+        let provenance_error = self.source_provenance_error.clone();
+        let resolution = ArchiveStore::resolve_live_publication_with_source_admission(
+            &root,
+            &request,
+            |live_request, audio_path, audio_sha256| {
+                if let Some(error) = provenance_error {
+                    return Err(format!("SourceProvenanceUnavailable: {error}"));
+                }
+                let Some(registry_root) = registry_root else {
+                    return Ok(());
+                };
+                crate::worker_ipc::runtime::register_live_audio_admission(
+                    &registry_root,
+                    live_request,
+                    audio_path,
+                    audio_sha256,
+                )
+            },
+        );
         let mut history = scan_archive_history(&root);
         if let Err(error) = resolution
             && let Some(item) = history
@@ -919,7 +950,10 @@ impl ImportRuntime {
         {
             item.diagnostic = Some(error);
         }
-        events.push_back(ImportEvent::History(history));
+        events.push_back(ImportEvent::HistoryForDestination {
+            destination,
+            history,
+        });
         Ok(())
     }
     pub(in crate::worker_ipc) fn persist_segment_effect(
@@ -984,7 +1018,7 @@ impl ImportRuntime {
                                     queue.set_status(
                                         job_id,
                                         generation,
-                                        crate::queue_store::QueueStatus::Interrupted,
+                                        crate::queue_store::QueueStatus::Cancelled,
                                     )?;
                                     Ok(Some(queue.entries()))
                                 } else {
@@ -1324,7 +1358,7 @@ impl ImportRuntime {
         let source_path = work.join("source.wav");
         let mut writer = crate::parakeet_audio::PcmPartWriter::create(&source_path)
             .map_err(|error| format!("AudioSource: {error}"))?;
-        crate::parakeet_audio::decode_file_to_parts(&request.source_path, &mut writer)?;
+        source_audio::decode_import_source_to_parts(request, &mut writer)?;
         writer
             .finish()
             .map_err(|error| format!("AudioSource: {error}"))?;

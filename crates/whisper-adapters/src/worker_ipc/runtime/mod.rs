@@ -1,7 +1,9 @@
 use super::*;
 
+mod cascade_removal;
 mod duplicates;
 mod effects;
+mod history_operations;
 mod import;
 mod live;
 mod poll;
@@ -11,6 +13,11 @@ pub(super) use poll_unified::NativeRetryState;
 mod queue;
 mod recovery;
 mod source_binding;
+mod unified_capture_stop;
+pub(in crate::worker_ipc) use source_binding::register_live_audio_admission;
+pub(in crate::worker_ipc) use source_binding::{
+    register_resumed_unified_capture_admission, register_unified_capture_admission,
+};
 mod support;
 pub(super) use live::{
     FinishedLiveWindow, ImportRequestState, LiveCaptureState, LiveRecoveryState, PendingLiveState,
@@ -26,7 +33,8 @@ pub(super) use poll::{
 };
 pub(super) use support::{
     PreflightResult, acceptance_barrier, collision_free_job_id, pending_unified_event_identity,
-    queued_request_identity_matches, recovery_stop_counters, scan_archive_history, unix_time_ms,
+    queued_request_identity_matches, recovery_stop_counters, scan_archive_history,
+    scan_archive_history_read_only, unix_time_ms,
 };
 #[cfg(feature = "recette-hooks")]
 pub(super) use support::{canonical_extended_acceptance_root, take_acceptance_worker_fault};
@@ -46,6 +54,8 @@ pub(super) struct ImportRuntime {
     pub(super) parakeet_paths: Option<crate::parakeet_import::ParakeetWorkerPaths>,
     pub(super) gpu_parakeet_paths: Option<crate::parakeet_import::ParakeetWorkerPaths>,
     pub(super) snapshot_registry_root: Option<PathBuf>,
+    pub(super) cascade_process_guard: Option<std::fs::File>,
+    pub(super) source_provenance_error: Option<String>,
     pub(super) require_snapshot_registry: bool,
     pub(super) parakeet: Option<crate::parakeet_import::ParakeetProcess>,
     pub(super) parakeet_events: VecDeque<WorkerEvent>,
@@ -183,12 +193,16 @@ impl ImportRuntime {
             require_snapshot_registry,
             native_unified_candidate_enabled,
         } = config;
-        Self {
+        let (source_provenance_error, recovered_cascade_events, cascade_process_guard) =
+            initialize_source_provenance(snapshot_registry_root.as_deref());
+        let runtime = Self {
             workers,
             model_catalog,
             parakeet_paths,
             gpu_parakeet_paths,
             snapshot_registry_root,
+            cascade_process_guard,
+            source_provenance_error,
             require_snapshot_registry,
             parakeet: None,
             parakeet_events: VecDeque::new(),
@@ -219,7 +233,7 @@ impl ImportRuntime {
             parakeet_live: None,
             microphone_test: None,
             automatic_final_outputs: HashMap::new(),
-            parakeet_pending_events: VecDeque::new(),
+            parakeet_pending_events: recovered_cascade_events.into(),
             pending_attempt_reset: None,
             pending_recovery_counters: None,
             live_pending_persistence: 0,
@@ -261,6 +275,40 @@ impl ImportRuntime {
             #[cfg(test)]
             controlled_skip_child_recycle: false,
             document_drains: VecDeque::new(),
+        };
+        runtime
+    }
+}
+
+fn initialize_source_provenance(
+    registry_root: Option<&Path>,
+) -> (Option<String>, VecDeque<ImportEvent>, Option<std::fs::File>) {
+    let Some(registry_root) = registry_root else {
+        return (None, VecDeque::new(), None);
+    };
+    if let Err(error) = crate::source_provenance::initialize_current_profile(registry_root) {
+        return (Some(error), VecDeque::new(), None);
+    }
+    let guard = match cascade_removal::acquire_cascade_process_guard(registry_root) {
+        Ok(guard) => guard,
+        Err(error) if error.starts_with("Busy:") => return (None, VecDeque::new(), None),
+        Err(error) => return (Some(error), VecDeque::new(), None),
+    };
+    match ImportRuntime::recover_cascade_removal_locked(registry_root) {
+        Ok(events) => {
+            let plans_remain = std::fs::read_dir(registry_root.join("cascade-removals"))
+                .ok()
+                .is_some_and(|entries| {
+                    entries.filter_map(Result::ok).any(|entry| {
+                        entry.path().extension().and_then(|value| value.to_str()) == Some("json")
+                    })
+                });
+            if plans_remain || !events.is_empty() {
+                (None, events.into(), Some(guard))
+            } else {
+                (None, events.into(), None)
+            }
         }
+        Err(error) => (Some(error), VecDeque::new(), None),
     }
 }

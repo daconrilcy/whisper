@@ -2,20 +2,23 @@ use super::*;
 
 impl<P: ImportIoPort> ImportApplication<P> {
     pub(super) fn update_close_ready(&mut self) {
-        self.view.close_ready = self.view.close_requested
-            && self.active.is_none()
-            && self.unified_captures.is_empty()
-            && !self.view.microphone_test_active
-            && self.automatic_final_identity.is_none()
-            && self.automatic_final_queue.is_empty()
-            && self.view.queue.is_empty()
-            && self.pending_enqueues.is_empty()
-            && self.pending_segments.is_empty()
-            && self.pending_live_segments.is_empty()
-            && self.pending_persistence == 0
-            && self.close_queue_removals.is_empty()
-            && self.view.duplicate_import_prompt.is_none()
-            && !self.view.queue_scan_pending;
+        self.view.close_ready =
+            self.view.close_requested
+                && self.active.is_none()
+                && self.unified_captures.is_empty()
+                && !self.view.microphone_test_active
+                && self.automatic_final_identity.is_none()
+                && self.automatic_final_queue.is_empty()
+                && !self.view.queue.iter().any(|entry| {
+                    entry.status == ImportQueueStatus::Waiting && entry.intent.is_some()
+                })
+                && self.pending_enqueues.is_empty()
+                && self.pending_segments.is_empty()
+                && self.pending_live_segments.is_empty()
+                && self.pending_persistence == 0
+                && self.close_queue_removals.is_empty()
+                && self.view.duplicate_import_prompt.is_none()
+                && !self.view.queue_scan_pending;
     }
 
     pub(super) fn drive_close_queue_removals(&mut self) -> Result<(), ApplicationError> {
@@ -26,7 +29,7 @@ impl<P: ImportIoPort> ImportApplication<P> {
             .view
             .queue
             .iter()
-            .filter(|entry| entry.status != ImportQueueStatus::Running)
+            .filter(|entry| entry.status == ImportQueueStatus::Waiting && entry.intent.is_some())
             .filter_map(|entry| {
                 let identity = CommandIdentity {
                     job_id: entry.request.job_id,
@@ -38,7 +41,7 @@ impl<P: ImportIoPort> ImportApplication<P> {
             .collect::<Vec<_>>();
         for (identity, destination) in removals {
             self.io
-                .submit(ImportEffect::RemoveQueued {
+                .submit(ImportEffect::SuspendQueueIntent {
                     job_id: identity.job_id,
                     generation: identity.generation,
                     destination,

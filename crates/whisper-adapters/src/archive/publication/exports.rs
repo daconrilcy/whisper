@@ -254,7 +254,7 @@ pub(in crate::archive) fn export_install_temporary_path(
     directory.join(format!("export.{extension}.install.pending"))
 }
 
-pub(in crate::archive) fn persisted_file_identity(path: &Path) -> Result<String, String> {
+pub(crate) fn persisted_file_identity(path: &Path) -> Result<String, String> {
     let handle = same_file::Handle::from_path(path)
         .map_err(|error| format!("StorageUnavailable: export file identity: {error}"))?;
     let mut hasher = FileIdentityHasher::default();
@@ -439,7 +439,7 @@ fn parse_generation_directory(directory: &Path) -> Result<(JobId, Generation), S
     Ok((job_id, generation))
 }
 
-fn verify_owned_export(
+pub(in crate::archive) fn verify_owned_export(
     exports: &Path,
     generation: &Path,
     ownership: &InstalledExportOwnership,

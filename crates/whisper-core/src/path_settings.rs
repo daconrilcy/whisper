@@ -11,6 +11,8 @@ pub enum PathField {
 pub struct StoredPaths {
     pub version: u8,
     pub audio_directory: Option<String>,
+    #[serde(default)]
+    pub audio_initial_directory: Option<String>,
     pub model_path: String,
     pub destination: String,
     #[serde(default)]
@@ -119,7 +121,16 @@ pub struct SaveAcknowledgement {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StartupComputePreference {
     Auto,
+    Cpu,
+    Gpu,
     FollowProbe,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreferenceOrigin {
+    Default,
+    Explicit,
+    Legacy,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -133,7 +144,9 @@ pub enum LegacyModelPath {
 pub struct ModelPreferenceSnapshot {
     pub revision: u64,
     pub preferred_model: Option<crate::model_catalog::ModelId>,
+    pub model_origin: PreferenceOrigin,
     pub startup_compute: StartupComputePreference,
+    pub compute_origin: PreferenceOrigin,
     pub legacy_model_path: LegacyModelPath,
 }
 
@@ -149,7 +162,9 @@ pub trait ModelPreferencePort {
         &mut self,
         revision: u64,
         preferred_model: Option<crate::model_catalog::ModelId>,
+        model_origin: PreferenceOrigin,
         startup_compute: StartupComputePreference,
+        compute_origin: PreferenceOrigin,
     ) -> ModelPreferenceAcknowledgement;
 }
 
@@ -162,7 +177,9 @@ pub enum ModelPreferenceSaveStatus {
 pub struct ModelPreferencesApp {
     port: Box<dyn ModelPreferencePort>,
     pub preferred_model: Option<crate::model_catalog::ModelId>,
+    pub model_origin: PreferenceOrigin,
     pub startup_compute: StartupComputePreference,
+    pub compute_origin: PreferenceOrigin,
     pub legacy_model_path: LegacyModelPath,
     revision: u64,
     status: Option<ModelPreferenceSaveStatus>,
@@ -173,21 +190,19 @@ impl ModelPreferencesApp {
         let loaded = port.load()?;
         let snapshot = loaded.unwrap_or(ModelPreferenceSnapshot {
             revision: 0,
-            preferred_model: Some(crate::model_catalog::ModelId::WhisperLargeV3Turbo),
-            startup_compute: StartupComputePreference::FollowProbe,
+            preferred_model: None,
+            model_origin: PreferenceOrigin::Default,
+            startup_compute: StartupComputePreference::Auto,
+            compute_origin: PreferenceOrigin::Default,
             legacy_model_path: LegacyModelPath::None,
         });
-        let preferred_model = match (snapshot.preferred_model, &snapshot.legacy_model_path) {
-            (Some(model), _) => Some(model),
-            (None, LegacyModelPath::Unknown(_)) => None,
-            (None, LegacyModelPath::None | LegacyModelPath::KnownTurbo(_)) => {
-                Some(crate::model_catalog::ModelId::WhisperLargeV3Turbo)
-            }
-        };
+        let preferred_model = snapshot.preferred_model;
         Ok(Self {
             port,
             preferred_model,
+            model_origin: snapshot.model_origin,
             startup_compute: snapshot.startup_compute,
+            compute_origin: snapshot.compute_origin,
             legacy_model_path: snapshot.legacy_model_path,
             revision: snapshot.revision,
             status: None,
@@ -196,11 +211,13 @@ impl ModelPreferencesApp {
 
     pub fn choose_model(&mut self, model: crate::model_catalog::ModelId) {
         self.preferred_model = Some(model);
+        self.model_origin = PreferenceOrigin::Explicit;
         self.persist();
     }
 
     pub fn choose_startup_compute(&mut self, preference: StartupComputePreference) {
         self.startup_compute = preference;
+        self.compute_origin = PreferenceOrigin::Explicit;
         self.persist();
     }
 
@@ -228,9 +245,13 @@ impl ModelPreferencesApp {
             });
             return;
         };
-        let acknowledgement = self
-            .port
-            .save(revision, self.preferred_model, self.startup_compute);
+        let acknowledgement = self.port.save(
+            revision,
+            self.preferred_model,
+            self.model_origin,
+            self.startup_compute,
+            self.compute_origin,
+        );
         if acknowledgement.revision != revision {
             self.status = Some(ModelPreferenceSaveStatus::Failed {
                 revision,
@@ -290,6 +311,7 @@ pub struct PathSettingsApp {
     pub model: String,
     pub destination: String,
     audio_directory: String,
+    pub audio_initial_directory: String,
     saved: StoredPaths,
     notice: Option<String>,
     save_revision: u64,
@@ -307,9 +329,11 @@ impl PathSettingsApp {
             model: defaults.model_path.clone(),
             destination: defaults.destination.clone(),
             audio_directory: defaults.audio_directory.clone(),
+            audio_initial_directory: defaults.audio_directory.clone(),
             saved: StoredPaths {
-                version: 2,
+                version: 3,
                 audio_directory: Some(defaults.audio_directory.clone()),
+                audio_initial_directory: Some(defaults.audio_directory.clone()),
                 model_path: defaults.model_path.clone(),
                 destination: defaults.destination.clone(),
                 microphone_id: None,
@@ -322,7 +346,7 @@ impl PathSettingsApp {
             save_status: SaveStatus::NotSaved,
         };
         match app.port.load() {
-            Ok(Some(saved)) if matches!(saved.version, 1 | 2) => app.restore(saved),
+            Ok(Some(saved)) if matches!(saved.version, 1 | 2 | 3) => app.restore(saved),
             Ok(Some(_)) => {
                 app.notice = Some(
                     "Réglages des chemins incompatibles : valeurs par défaut utilisées.".into(),
@@ -352,16 +376,27 @@ impl PathSettingsApp {
                 invalid_gains += 1;
             }
         }
-        if let Some(directory) = saved.audio_directory {
-            if self
-                .port
-                .exists(Path::new(&directory), PathField::Destination)
-            {
-                self.audio_directory = directory;
-            } else {
-                missing.push("dossier du dernier audio");
-            }
+        let last_audio_directory = saved.audio_directory.as_ref().filter(|directory| {
+            self.port
+                .exists(Path::new(directory), PathField::Destination)
+        });
+        if saved.audio_directory.is_some() && last_audio_directory.is_none() {
+            missing.push("dossier du dernier audio");
         }
+        let initial_audio_directory = saved.audio_initial_directory.as_ref().filter(|directory| {
+            self.port
+                .exists(Path::new(directory), PathField::Destination)
+        });
+        if saved.audio_initial_directory.is_some() && initial_audio_directory.is_none() {
+            missing.push("dossier audio initial");
+        }
+        self.audio_directory = last_audio_directory
+            .or(initial_audio_directory.clone())
+            .cloned()
+            .unwrap_or_else(|| self.audio_directory.clone());
+        self.audio_initial_directory = initial_audio_directory
+            .cloned()
+            .unwrap_or_else(|| self.audio_initial_directory.clone());
         if self
             .port
             .exists(Path::new(&saved.model_path), PathField::Model)
@@ -392,8 +427,9 @@ impl PathSettingsApp {
         }
         self.notice = (!notices.is_empty()).then(|| notices.join(" "));
         self.saved = StoredPaths {
-            version: saved.version,
-            audio_directory: Some(self.audio_directory.clone()),
+            version: 3,
+            audio_directory: saved.audio_directory,
+            audio_initial_directory: Some(self.audio_initial_directory.clone()),
             model_path: self.model.clone(),
             destination: self.destination.clone(),
             microphone_id: saved.microphone_id,
@@ -492,9 +528,21 @@ impl PathSettingsApp {
     }
 
     pub fn commit_all(&mut self) {
+        self.commit_audio_initial_directory();
         self.commit_manual(PathField::Audio);
         self.commit_manual(PathField::Model);
         self.commit_manual(PathField::Destination);
+    }
+
+    pub fn commit_audio_initial_directory(&mut self) {
+        let directory = self.audio_initial_directory.trim();
+        if self
+            .port
+            .exists(Path::new(directory), PathField::Destination)
+        {
+            self.saved.audio_initial_directory = Some(directory.to_owned());
+            self.save();
+        }
     }
 
     pub fn microphone_preference(&self) -> crate::microphone::MicrophoneChoice {
@@ -536,7 +584,7 @@ impl PathSettingsApp {
                 .microphone_gains_db
                 .insert(identity.as_str().to_owned(), i64::from(gain.value()));
         }
-        self.saved.version = 2;
+        self.saved.version = 3;
         self.save();
     }
 
@@ -615,237 +663,4 @@ impl PathSettingsApp {
 }
 
 #[cfg(test)]
-mod microphone_tests {
-    use super::{PathDefaults, PathField, PathPort, PathSettingsApp, SaveStatus, StoredPaths};
-    use crate::MicrophoneChoice;
-    use std::{
-        cell::RefCell,
-        path::{Path, PathBuf},
-        rc::Rc,
-    };
-
-    struct MemoryPort(Rc<RefCell<Option<StoredPaths>>>);
-
-    struct AckPort {
-        saved: Rc<RefCell<Option<StoredPaths>>>,
-        acknowledgements: Rc<RefCell<std::collections::VecDeque<super::SaveAcknowledgement>>>,
-        submit_error: Option<String>,
-    }
-
-    impl PathPort for AckPort {
-        fn load(&self) -> Result<Option<StoredPaths>, String> {
-            Ok(self.saved.borrow().clone())
-        }
-
-        fn save(&mut self, _revision: u64, paths: StoredPaths) -> Result<(), String> {
-            if let Some(error) = &self.submit_error {
-                return Err(error.clone());
-            }
-            *self.saved.borrow_mut() = Some(paths);
-            Ok(())
-        }
-
-        fn pick(&mut self, _field: PathField, _directory: &Path) -> Option<PathBuf> {
-            None
-        }
-
-        fn exists(&self, _path: &Path, _field: PathField) -> bool {
-            true
-        }
-
-        fn has_pending_save(&self) -> bool {
-            !self.acknowledgements.borrow().is_empty()
-        }
-
-        fn poll_save_acknowledgement(&mut self) -> Option<super::SaveAcknowledgement> {
-            self.acknowledgements.borrow_mut().pop_front()
-        }
-    }
-
-    impl PathPort for MemoryPort {
-        fn load(&self) -> Result<Option<StoredPaths>, String> {
-            Ok(self.0.borrow().clone())
-        }
-
-        fn save(&mut self, _revision: u64, paths: StoredPaths) -> Result<(), String> {
-            *self.0.borrow_mut() = Some(paths);
-            Ok(())
-        }
-
-        fn pick(&mut self, _field: PathField, _directory: &Path) -> Option<PathBuf> {
-            None
-        }
-
-        fn exists(&self, _path: &Path, _field: PathField) -> bool {
-            true
-        }
-
-        fn has_pending_save(&self) -> bool {
-            false
-        }
-
-        fn poll_save_acknowledgement(&mut self) -> Option<super::SaveAcknowledgement> {
-            None
-        }
-    }
-
-    #[test]
-    fn microphone_preference_survives_path_save_and_reopen() {
-        let state = Rc::new(RefCell::new(None));
-        let defaults = || PathDefaults {
-            audio_directory: "audio".into(),
-            model_path: "model".into(),
-            destination: "output".into(),
-        };
-        let mut first = PathSettingsApp::new(defaults(), Box::new(MemoryPort(state.clone())));
-        first.set_microphone_preference(&MicrophoneChoice::Device("wasapi:one".into()));
-        first.commit_manual(PathField::Model);
-        let reopened = PathSettingsApp::new(defaults(), Box::new(MemoryPort(state)));
-        assert_eq!(
-            reopened.microphone_preference(),
-            MicrophoneChoice::Device("wasapi:one".into())
-        );
-        assert_eq!(reopened.model, "model");
-    }
-
-    #[test]
-    fn microphone_gains_are_persisted_per_identity_and_neutral_is_absent() {
-        let state = Rc::new(RefCell::new(None));
-        let defaults = || PathDefaults {
-            audio_directory: "audio".into(),
-            model_path: "model".into(),
-            destination: "output".into(),
-        };
-        let a = crate::microphone_level::MicrophoneIdentity::new("wasapi:id-A").unwrap();
-        let b = crate::microphone_level::MicrophoneIdentity::new("wasapi:id-B").unwrap();
-        let mut app = PathSettingsApp::new(defaults(), Box::new(MemoryPort(state.clone())));
-        assert_eq!(
-            app.microphone_gain(&a),
-            crate::microphone_level::GainDb::NEUTRAL
-        );
-        app.set_microphone_preference(&MicrophoneChoice::Device("wasapi:id-A".into()));
-        app.set_microphone_gain(&a, crate::microphone_level::GainDb::new(9).unwrap());
-        app.set_microphone_gain(&b, crate::microphone_level::GainDb::new(-3).unwrap());
-        app.set_microphone_gain(&a, crate::microphone_level::GainDb::NEUTRAL);
-
-        let reopened = PathSettingsApp::new(defaults(), Box::new(MemoryPort(state.clone())));
-        assert_eq!(
-            reopened.microphone_gain(&a),
-            crate::microphone_level::GainDb::NEUTRAL
-        );
-        assert_eq!(reopened.microphone_gain(&b).value(), -3);
-        assert_eq!(
-            reopened.microphone_preference(),
-            MicrophoneChoice::Device("wasapi:id-A".into())
-        );
-        let stored = state.borrow().clone().unwrap();
-        assert_eq!(stored.version, 2);
-        assert!(!stored.microphone_gains_db.contains_key("wasapi:id-A"));
-        assert_eq!(stored.microphone_gains_db.get("wasapi:id-B"), Some(&-3));
-    }
-
-    #[test]
-    fn invalid_gain_is_neutralized_alone_and_reported() {
-        let saved = StoredPaths {
-            version: 2,
-            audio_directory: Some("audio".into()),
-            model_path: "model".into(),
-            destination: "output".into(),
-            microphone_id: Some("wasapi:preferred".into()),
-            gpu_device_id: Some("gpu:preferred".into()),
-            microphone_gains_db: std::collections::BTreeMap::from([
-                ("wasapi:bad".into(), 100),
-                ("wasapi:good".into(), 7),
-            ]),
-        };
-        let bad = crate::microphone_level::MicrophoneIdentity::new("wasapi:bad").unwrap();
-        let good = crate::microphone_level::MicrophoneIdentity::new("wasapi:good").unwrap();
-        let state = Rc::new(RefCell::new(Some(saved.clone())));
-        let mut app = PathSettingsApp::new(
-            PathDefaults {
-                audio_directory: "audio-default".into(),
-                model_path: "model-default".into(),
-                destination: "output-default".into(),
-            },
-            Box::new(MemoryPort(state.clone())),
-        );
-        assert_eq!(
-            app.microphone_gain(&bad),
-            crate::microphone_level::GainDb::NEUTRAL
-        );
-        assert_eq!(app.microphone_gain(&good).value(), 7);
-        assert!(app.take_startup_notice().unwrap().contains("neutralisé"));
-        app.set_gpu_preference(Some("gpu:new".into()));
-        let saved = state.borrow().clone().unwrap();
-        assert_eq!(saved.microphone_id.as_deref(), Some("wasapi:preferred"));
-        assert_eq!(saved.gpu_device_id.as_deref(), Some("gpu:new"));
-        assert_eq!(
-            saved.microphone_gains_db,
-            std::collections::BTreeMap::from([("wasapi:good".into(), 7)])
-        );
-    }
-
-    #[test]
-    fn stale_save_ack_is_ignored_and_failed_latest_save_is_visible_without_losing_live_gain() {
-        let saved = Rc::new(RefCell::new(None));
-        let acknowledgements = Rc::new(RefCell::new(std::collections::VecDeque::new()));
-        let defaults = PathDefaults {
-            audio_directory: "audio".into(),
-            model_path: "model".into(),
-            destination: "output".into(),
-        };
-        let identity = crate::microphone_level::MicrophoneIdentity::new("wasapi:active").unwrap();
-        let mut app = PathSettingsApp::new(
-            defaults,
-            Box::new(AckPort {
-                saved: saved.clone(),
-                acknowledgements: acknowledgements.clone(),
-                submit_error: None,
-            }),
-        );
-        app.set_microphone_gain(&identity, crate::microphone_level::GainDb::new(4).unwrap());
-        app.set_microphone_gain(&identity, crate::microphone_level::GainDb::new(8).unwrap());
-        assert_eq!(app.save_status(), &SaveStatus::Pending { revision: 2 });
-        acknowledgements
-            .borrow_mut()
-            .push_front(super::SaveAcknowledgement {
-                revision: 1,
-                result: Ok(()),
-            });
-        assert_eq!(app.poll_notice(), None);
-        assert_eq!(app.save_status(), &SaveStatus::Pending { revision: 2 });
-        acknowledgements
-            .borrow_mut()
-            .push_front(super::SaveAcknowledgement {
-                revision: 2,
-                result: Err("disque indisponible".into()),
-            });
-        assert!(app.poll_notice().unwrap().contains("n'a pas été mémorisée"));
-        assert_eq!(
-            app.save_status(),
-            &SaveStatus::Failed {
-                revision: 2,
-                error: "disque indisponible".into()
-            }
-        );
-        assert_eq!(app.microphone_gain(&identity).value(), 8);
-
-        let failing = PathSettingsApp::new(
-            PathDefaults {
-                audio_directory: "audio".into(),
-                model_path: "model".into(),
-                destination: "output".into(),
-            },
-            Box::new(AckPort {
-                saved: Rc::new(RefCell::new(None)),
-                acknowledgements: Rc::new(RefCell::new(std::collections::VecDeque::new())),
-                submit_error: Some("écriture refusée".into()),
-            }),
-        );
-        let mut failing = failing;
-        failing.set_microphone_gain(&identity, crate::microphone_level::GainDb::new(5).unwrap());
-        assert_eq!(failing.microphone_gain(&identity).value(), 5);
-        assert!(matches!(failing.save_status(), SaveStatus::Failed { .. }));
-        assert!(failing.poll_notice().unwrap().contains("écriture refusée"));
-    }
-}
+mod tests;

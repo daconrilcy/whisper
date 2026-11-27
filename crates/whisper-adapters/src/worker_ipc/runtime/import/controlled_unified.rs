@@ -75,7 +75,7 @@ impl ImportRuntime {
         let source_path = work.join("source.wav");
         let mut writer = crate::parakeet_audio::PcmPartWriter::create(&source_path)
             .map_err(|error| format!("AudioSource: {error}"))?;
-        crate::parakeet_audio::decode_file_to_parts(&request.source_path, &mut writer)?;
+        super::source_audio::decode_import_source_to_parts(request, &mut writer)?;
         writer
             .finish()
             .map_err(|error| format!("AudioSource: {error}"))?;

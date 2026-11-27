@@ -122,6 +122,11 @@ fn restored_live_recovery_is_visible_without_automatically_starting_a_new_passag
             generation: request.generation,
             complete: false,
             source_sha256: String::new(),
+            source_path: None,
+            text_path: None,
+            display_name: None,
+            first_sentence_preview: None,
+            output_directory: None,
             diagnostic: Some("Recoverable: interrupted passage".into()),
             live_recovery: Some(LiveRecoveryInfo {
                 request,

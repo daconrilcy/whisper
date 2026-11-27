@@ -13,7 +13,19 @@ pub struct RecoverySnapshot {
 
 /// Restores state for display and explicit user choice; it never starts a worker.
 pub fn scan(destination: &Path) -> Result<RecoverySnapshot, String> {
-    let mut queue = QueueStore::open(destination)?;
+    scan_with_registry(destination, None)
+}
+
+pub(crate) fn scan_with_registry(
+    destination: &Path,
+    registry_root: Option<&Path>,
+) -> Result<RecoverySnapshot, String> {
+    let mut queue = match registry_root {
+        Some(registry_root) => {
+            QueueStore::open_and_reconcile_managed_copies_for_profile(destination, registry_root)?
+        }
+        None => QueueStore::open_and_reconcile_managed_copies(destination)?,
+    };
     let archives = ArchiveStore::scan(destination)?;
     for entry in queue.entries() {
         if archives.iter().any(|archive| {
@@ -21,11 +33,20 @@ pub fn scan(destination: &Path) -> Result<RecoverySnapshot, String> {
                 && archive.job_id == entry.request.job_id
                 && archive.generation == entry.request.generation
         }) {
-            queue.remove(entry.request.job_id, entry.request.generation)?;
+            if entry.status != QueueStatus::Published {
+                queue.recover_status(
+                    entry.request.job_id,
+                    entry.request.generation,
+                    QueueStatus::Published,
+                )?;
+            }
             continue;
         }
-        if entry.status == QueueStatus::Running {
-            queue.set_status(
+        if matches!(
+            entry.status,
+            QueueStatus::Running | QueueStatus::Waiting | QueueStatus::Cancelling
+        ) {
+            queue.recover_status(
                 entry.request.job_id,
                 entry.request.generation,
                 QueueStatus::Interrupted,

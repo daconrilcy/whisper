@@ -727,14 +727,14 @@ function Get-StructuralClippyKey($Diagnostic, [string]$RepositoryRoot) {
     if ([string]::IsNullOrWhiteSpace($packageId)) { throw "Structural Clippy diagnostic $lint has no package id." }
     $package = $packageId
     if ($packageId -match '^path\+.+/([^/#]+)(?:#[^/]*)?$') { $package = [Uri]::UnescapeDataString($Matches[1]) }
-    $path = ([string]$span.file_name).Replace('\','/')
-    if ([string]::IsNullOrWhiteSpace($path)) { throw "Structural Clippy diagnostic $lint has no source path." }
-    if ([IO.Path]::IsPathRooted([string]$span.file_name)) {
-        $root = (Get-FullPath $RepositoryRoot).Replace('\','/') + '/'
-        if (-not $path.StartsWith($root,[StringComparison]::OrdinalIgnoreCase)) { throw "Structural Clippy path is outside the worktree: $path" }
-        $path = $path.Substring($root.Length)
-    }
-    while ($path.StartsWith('./',[StringComparison]::Ordinal)) { $path = $path.Substring(2) }
+    $sourcePath = [string]$span.file_name
+    if ([string]::IsNullOrWhiteSpace($sourcePath)) { throw "Structural Clippy diagnostic $lint has no source path." }
+    $rootPath = Get-FullPath $RepositoryRoot
+    if (-not [IO.Path]::IsPathRooted($sourcePath)) { $sourcePath = Join-Path $rootPath $sourcePath }
+    $canonicalSourcePath = [IO.Path]::GetFullPath($sourcePath)
+    $rootPrefix = $rootPath.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
+    if (-not $canonicalSourcePath.StartsWith($rootPrefix,[StringComparison]::OrdinalIgnoreCase)) { throw "Structural Clippy path is outside the worktree: $sourcePath" }
+    $path = $canonicalSourcePath.Substring($rootPrefix.Length).Replace('\','/')
     if (($path -split '/') -contains '..' -or ($path -split '/') -contains '.' -or $path.Contains("`t")) { throw "Structural Clippy path is not a normalized relative path: $path" }
     $signature = ([regex]::Replace([string]$span.text[0].text,'\s+',' ')).Trim()
     $functionMatch = [regex]::Match($signature,'\bfn\s+([A-Za-z_][A-Za-z0-9_]*)')
@@ -882,6 +882,9 @@ function Invoke-StructuralClippySelfTests {
     $publicFunction = Get-StructuralClippyKey ((New-StructuralClippyFixture 'clippy::too_many_lines' 'crates/fixture/src/lib.rs' 'pub fn a(value: usize) {' 60 | ConvertFrom-Json)) $repo
     if ($restrictedFunction -cne $publicFunction -or -not $restrictedFunction.EndsWith('|fn a',[StringComparison]::Ordinal)) { throw 'Structural Clippy SelfTest did not normalize visibility for the same function name.' }
     $positive++
+    $normalizedManifestPath = Get-StructuralClippyKey ((New-StructuralClippyFixture 'clippy::too_many_lines' 'crates/whisper-adapters/../../scripts/recette-build.rs' $baseSignature 10 | ConvertFrom-Json)) $repo
+    if ($normalizedManifestPath.IndexOf('|scripts/recette-build.rs|',[StringComparison]::Ordinal) -lt 0) { throw 'Structural Clippy SelfTest did not canonicalize a manifest-relative source path.' }
+    $positive++
     foreach ($case in @(
         @{ Name='new alert'; Lines=@((New-StructuralClippyFixture 'clippy::cognitive_complexity' 'crates/fixture/src/lib.rs' 'fn fresh() {' 20)); Baseline=$baseline; Match='clippy::cognitive_complexity' },
         @{ Name='same-key duplicate occurrence'; Lines=@($baseRecord,(New-StructuralClippyFixture 'clippy::too_many_lines' 'crates/fixture/src/lib.rs' $baseSignature 10 'lib' 100)); Baseline=$baseline; Match='current=2, baseline=1' },
@@ -898,6 +901,11 @@ function Invoke-StructuralClippySelfTests {
     $rejected = $false
     try { [void](Compare-StructuralClippy ($missingSpan | ConvertTo-Json -Depth 8 -Compress) $baseline $repo) } catch { $rejected = $_.Exception.Message.Contains('no primary source text') }
     if (-not $rejected) { throw 'Structural Clippy SelfTest accepted a primary span without text.' }
+    $negative++
+    $outsideWorktree = New-StructuralClippyFixture 'clippy::too_many_lines' '../../outside.rs' $baseSignature 10 | ConvertFrom-Json
+    $rejected = $false
+    try { [void](Get-StructuralClippyKey $outsideWorktree $repo) } catch { $rejected = $_.Exception.Message.Contains('outside the worktree') }
+    if (-not $rejected) { throw 'Structural Clippy SelfTest accepted a source path outside the worktree.' }
     $negative++
     $rejected = $false
     try { [void](Read-StructuralClippyBaseline (Join-Path $runRoot ('missing-baseline-' + [guid]::NewGuid().ToString('N') + '.tsv'))) } catch { $rejected = $_.Exception.Message.Contains('baseline is missing') }

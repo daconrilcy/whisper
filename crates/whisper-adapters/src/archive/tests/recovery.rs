@@ -32,6 +32,89 @@
     }
 
     #[test]
+    fn read_only_live_scan_does_not_repair_a_replaced_transcript_alias() {
+        let root = archive_characterization_root("readonly-live-alias");
+        let request = LiveRequest {
+            job_id: JobId(0x4a11),
+            generation: Generation::first(),
+            model_path: "unused-model.gguf".into(),
+            model_sha256: [0; 32],
+            destination: root.to_string_lossy().into_owned(),
+            group_offset_samples: 0,
+            auto_stop_after_speech_samples: None,
+            microphone: whisper_core::MicrophoneChoice::Device("test:readonly-alias".into()),
+            microphone_gain_db: 0,
+            config: whisper_core::JobConfig {
+                language: whisper_core::LanguageChoice::Automatic,
+                compute: whisper_core::ComputeChoice::Cpu,
+            },
+        };
+        let mut archive = LiveArchive::prepare(&root, request).unwrap();
+        archive.capture_started().unwrap();
+        archive.append_mp3_packet(b"synthetic mp3 bytes").unwrap();
+        let segment = WorkerSegment {
+            job_id: JobId(0x4a11),
+            generation: Generation::first(),
+            instance_id: 0,
+            segment_id: whisper_core::SegmentId(1),
+            range: SourceRange::new(0, 160, 16_000).unwrap(),
+            text: "verified transcript".into(),
+        };
+        archive.persist_segment(&segment, 160).unwrap();
+        archive
+            .persist_window_finished(1, SourceRange::new(0, 160, 16_000).unwrap(), 1, 160)
+            .unwrap();
+        let staging = root
+            .join("transcriptions")
+            .join(format!("{:032x}", JobId(0x4a11).0))
+            .join("live")
+            .join("passage-1.pcm");
+        let pcm_payload = vec![0_u8; 160 * 2];
+        let mut pcm_file = PCM_STAGING_HEADER.to_vec();
+        pcm_file.extend_from_slice(&pcm_payload);
+        fs::write(&staging, pcm_file).unwrap();
+        let pcm_sha: [u8; 32] = Sha256::digest(&pcm_payload).into();
+        archive.publish(160, 160, pcm_sha).unwrap();
+        let alias = staging.with_file_name("transcript.txt");
+        fs::write(&alias, b"foreign replacement must survive").unwrap();
+
+        let scan = ArchiveStore::scan_read_only(&root).unwrap();
+
+        assert!(
+            scan.iter()
+                .any(|entry| entry.job_id == JobId(0x4a11) && entry.complete)
+        );
+        assert_eq!(
+            fs::read(alias).unwrap(),
+            b"foreign replacement must survive"
+        );
+    }
+
+    #[test]
+    fn read_only_archive_scan_never_repairs_a_partial_segment_tail() {
+        let root = archive_characterization_root("readonly-segment-tail");
+        let generation = create_healthy_archive_scan_fixture(&root);
+        let journal = generation.join("segments.jsonl");
+        OpenOptions::new()
+            .append(true)
+            .open(&journal)
+            .unwrap()
+            .write_all(b"{\"sequence\":")
+            .unwrap();
+        let before = fs::read(&journal).unwrap();
+
+        let entries = ArchiveStore::scan_read_only(&root).unwrap();
+
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| entry.job_id == JobId(7) && entry.complete)
+        );
+        assert_eq!(fs::read(&journal).unwrap(), before);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn scan_preserves_healthy_entries_and_reports_each_corrupt_generation() {
         let root = std::env::temp_dir().join(format!(
             "whisper-archive-scan-{}-{}",
@@ -43,6 +126,45 @@
         ));
         let healthy = create_healthy_archive_scan_fixture(&root);
         create_corrupt_archive_scan_fixtures(&root, &healthy);
+        let exported_text = root.join("exports").join("fixture.txt");
+        fs::create_dir_all(exported_text.parent().unwrap()).unwrap();
+        fs::write(&exported_text, b"healthy").unwrap();
+        let publication_index = root.join(".whisper-publications").join("index.json");
+        fs::create_dir_all(publication_index.parent().unwrap()).unwrap();
+        fs::write(
+            publication_index,
+            serde_json::json!({
+                "version": 1,
+                "records": [{
+                    "job_id": 7,
+                    "generation": 1,
+                    "source_sha256": "a".repeat(64),
+                    "export_basename": "fixture",
+                    "active": true,
+                    "success_ordinal": 1
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let healthy_entry = ArchiveStore::scan(&root)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.job_id == JobId(7))
+            .unwrap();
+        assert_eq!(healthy_entry.source_path.as_deref(), Some("fixture.wav"));
+        assert_eq!(
+            healthy_entry.text_path.as_deref(),
+            Some(
+                root.join("transcriptions")
+                    .join(format!("{:032x}", 7_u128))
+                    .join("1")
+                    .join("transcript.txt")
+                    .to_str()
+                    .unwrap()
+            )
+        );
+        assert!(exported_text.is_file());
         assert_corrupt_archive_scan_results(&root);
     }
 
@@ -337,9 +459,7 @@
         assert_eq!(first.queue.len(), 1);
         assert_eq!(first.queue[0].request.job_id, other.job_id);
         assert!(ArchiveStore::scan(root).unwrap().iter().any(|entry| {
-            entry.job_id == request.job_id
-                && entry.generation == request.generation
-                && entry.complete
+            entry.job_id == request.job_id && entry.generation == request.generation && entry.complete
         }));
         assert!(
             !QueueStore::open(root)

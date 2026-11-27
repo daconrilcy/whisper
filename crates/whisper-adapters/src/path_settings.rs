@@ -12,7 +12,7 @@ use whisper_core::{
     model_selection_app::is_known_historical_path,
     path_settings::{
         LegacyModelPath, ModelPreferenceAcknowledgement, ModelPreferencePort,
-        ModelPreferenceSnapshot, StartupComputePreference,
+        ModelPreferenceSnapshot, PreferenceOrigin, StartupComputePreference,
     },
 };
 
@@ -229,7 +229,9 @@ impl ModelPreferencePort for WindowsModelPreferencePort {
                 Ok(Some(ModelPreferenceSnapshot {
                     revision: 0,
                     preferred_model,
-                    startup_compute: StartupComputePreference::FollowProbe,
+                    model_origin: PreferenceOrigin::Default,
+                    startup_compute: StartupComputePreference::Auto,
+                    compute_origin: PreferenceOrigin::Default,
                     legacy_model_path: legacy,
                 }))
             }
@@ -242,13 +244,30 @@ impl ModelPreferencePort for WindowsModelPreferencePort {
                     Some("ParakeetTdt06BV3") => Some(ModelId::ParakeetTdt06BV3),
                     _ => None,
                 };
+                let model_origin = preference_origin(&value, "model_preference_origin")
+                    .unwrap_or_else(|| match preferred_model {
+                        Some(ModelId::WhisperLargeV3Turbo) => PreferenceOrigin::Default,
+                        Some(ModelId::ParakeetTdt06BV3) => PreferenceOrigin::Legacy,
+                        None => PreferenceOrigin::Default,
+                    });
                 let startup_compute = match value
                     .get("startup_compute")
                     .and_then(serde_json::Value::as_str)
                 {
                     Some("Auto") => StartupComputePreference::Auto,
-                    _ => StartupComputePreference::FollowProbe,
+                    Some("Cpu") => StartupComputePreference::Cpu,
+                    Some("Gpu") => StartupComputePreference::Gpu,
+                    Some("FollowProbe") => StartupComputePreference::FollowProbe,
+                    _ => StartupComputePreference::Auto,
                 };
+                let compute_origin = preference_origin(&value, "compute_preference_origin")
+                    .unwrap_or_else(|| {
+                        if value.get("startup_compute").is_some() {
+                            PreferenceOrigin::Legacy
+                        } else {
+                            PreferenceOrigin::Default
+                        }
+                    });
                 let legacy_model_path = value
                     .get("legacy_model_path")
                     .and_then(serde_json::Value::as_str)
@@ -266,7 +285,9 @@ impl ModelPreferencePort for WindowsModelPreferencePort {
                         .and_then(serde_json::Value::as_u64)
                         .unwrap_or(0),
                     preferred_model,
+                    model_origin,
                     startup_compute,
+                    compute_origin,
                     legacy_model_path,
                 }))
             }
@@ -278,13 +299,17 @@ impl ModelPreferencePort for WindowsModelPreferencePort {
         &mut self,
         revision: u64,
         preferred_model: Option<ModelId>,
+        model_origin: PreferenceOrigin,
         startup_compute: StartupComputePreference,
+        compute_origin: PreferenceOrigin,
     ) -> ModelPreferenceAcknowledgement {
         let result = write_model_preferences(
             &self.file,
             revision,
             preferred_model,
+            model_origin,
             startup_compute,
+            compute_origin,
             &self.known_historical_turbo_path,
         );
         ModelPreferenceAcknowledgement { revision, result }
@@ -311,7 +336,11 @@ fn write_settings(path: &Path, revision: u64, paths: &StoredPaths) -> Result<(),
     );
     object.insert(
         "audio_directory".into(),
-        serde_json::to_value(&paths.audio_directory).map_err(|error| error.to_string())?,
+        serde_json::json!(paths.audio_directory),
+    );
+    object.insert(
+        "audio_initial_directory".into(),
+        serde_json::json!(paths.audio_initial_directory),
     );
     object.insert("model_path".into(), serde_json::json!(paths.model_path));
     object.insert("destination".into(), serde_json::json!(paths.destination));
@@ -334,7 +363,9 @@ fn write_model_preferences(
     path: &Path,
     revision: u64,
     preferred_model: Option<ModelId>,
+    model_origin: PreferenceOrigin,
     startup_compute: StartupComputePreference,
+    compute_origin: PreferenceOrigin,
     known_historical_turbo_path: &str,
 ) -> Result<(), String> {
     let _guard = settings_write_lock()
@@ -404,14 +435,41 @@ fn write_model_preferences(
         }),
     );
     object.insert(
+        "model_preference_origin".into(),
+        serde_json::json!(preference_origin_name(model_origin)),
+    );
+    object.insert(
         "startup_compute".into(),
         serde_json::json!(match startup_compute {
             StartupComputePreference::Auto => "Auto",
+            StartupComputePreference::Cpu => "Cpu",
+            StartupComputePreference::Gpu => "Gpu",
             StartupComputePreference::FollowProbe => "FollowProbe",
         }),
     );
+    object.insert(
+        "compute_preference_origin".into(),
+        serde_json::json!(preference_origin_name(compute_origin)),
+    );
     object.insert("preference_revision".into(), serde_json::json!(revision));
     write_settings_value(path, revision, &value)
+}
+
+fn preference_origin(value: &serde_json::Value, key: &str) -> Option<PreferenceOrigin> {
+    match value.get(key).and_then(serde_json::Value::as_str) {
+        Some("Default") => Some(PreferenceOrigin::Default),
+        Some("Explicit") => Some(PreferenceOrigin::Explicit),
+        Some("Legacy") => Some(PreferenceOrigin::Legacy),
+        _ => None,
+    }
+}
+
+fn preference_origin_name(origin: PreferenceOrigin) -> &'static str {
+    match origin {
+        PreferenceOrigin::Default => "Default",
+        PreferenceOrigin::Explicit => "Explicit",
+        PreferenceOrigin::Legacy => "Legacy",
+    }
 }
 
 fn settings_write_lock() -> &'static Mutex<()> {
@@ -533,6 +591,7 @@ mod tests {
         );
         assert_eq!(app.model, "model");
         assert_eq!(app.destination, "output");
+        assert_eq!(app.audio_initial_directory, "audio-default");
         assert_eq!(
             app.microphone_preference(),
             whisper_core::microphone::MicrophoneChoice::Device("wasapi:preferred".into())

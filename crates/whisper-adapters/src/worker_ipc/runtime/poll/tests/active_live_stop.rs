@@ -433,6 +433,105 @@ fn poll_stopped_live_publishes_confirmed_durable_audio() {
 }
 
 #[test]
+fn stopped_live_mp3_is_registered_before_archive_commit() {
+    let root = TestRoot::new("active-live-provenance");
+    let job_id = JobId(0x99624);
+    let registry = root.0.join("settings/reprocessing-snapshots");
+    fs::create_dir_all(&registry).unwrap();
+    crate::source_provenance::initialize(&registry).unwrap();
+    let mut runtime = active_live_runtime(&root.0, job_id);
+    runtime.snapshot_registry_root = Some(registry.clone());
+    let request = runtime.live.as_ref().unwrap().request.clone();
+    runtime.live.as_mut().unwrap().stop_requested = true;
+    confirm_prefix(&mut runtime, PCM_SAMPLES);
+    attach_exited_worker_stopped(&mut runtime, &root.0, job_id);
+
+    assert!(matches!(
+        runtime.poll(),
+        Some(Ok(ImportEvent::Published { job_id: actual, generation }))
+            if actual == job_id && generation == Generation::first()
+    ));
+    let audio = live_archive_directory(&root.0, job_id).join("passage-1.mp3");
+    let (destinations, admissions) = crate::source_provenance::all_admissions(&registry).unwrap();
+    assert!(
+        destinations.contains(
+            &Path::new(&request.destination)
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        )
+    );
+    assert_eq!(admissions.len(), 1);
+    assert_eq!(admissions[0].job_id, job_id);
+    assert_eq!(admissions[0].generation, Generation::first());
+    assert_eq!(
+        admissions[0].source_path,
+        audio.canonicalize().unwrap().to_string_lossy()
+    );
+    assert!(admissions[0].file_identity.is_some());
+    let published = crate::archive::ArchiveStore::scan(Path::new(&request.destination)).unwrap();
+    let entry = published
+        .iter()
+        .find(|entry| entry.job_id == job_id && entry.generation == Generation::first())
+        .unwrap();
+    assert_eq!(admissions[0].source_sha256, entry.source_sha256);
+
+    let target = whisper_core::ports::TreatmentIdentity {
+        destination: Path::new(&request.destination)
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        job_id,
+        generation: Generation::first(),
+    };
+    let cascade = whisper_core::ports::CascadeRemovalRequest {
+        target: target.clone(),
+        expected_source_sha256: entry.source_sha256.clone(),
+        source_path: Some(audio.to_string_lossy().into_owned()),
+    };
+    let mut events = VecDeque::new();
+    runtime
+        .prepare_cascade_removal(cascade.clone(), &mut events)
+        .unwrap();
+    let preview = match events.pop_front().unwrap() {
+        ImportEvent::CascadeRemovalUpdated(view) => view,
+        event => panic!("expected live cascade preview, got {event:?}"),
+    };
+    assert_eq!(
+        preview.stage,
+        whisper_core::ports::CascadeRemovalStage::AwaitingConfirmation
+    );
+    runtime
+        .cancel_cascade_removal(preview.operation, &mut VecDeque::new())
+        .unwrap();
+    assert!(audio.is_file());
+    assert!(
+        !ArchiveStore::scan(Path::new(&request.destination))
+            .unwrap()
+            .is_empty()
+    );
+
+    runtime
+        .prepare_cascade_removal(cascade, &mut events)
+        .unwrap();
+    let preview = match events.pop_front().unwrap() {
+        ImportEvent::CascadeRemovalUpdated(view) => view,
+        event => panic!("expected renewed live cascade preview, got {event:?}"),
+    };
+    runtime
+        .confirm_cascade_removal(preview.operation, &mut events)
+        .unwrap();
+    assert!(!audio.exists());
+    assert!(
+        ArchiveStore::scan(Path::new(&request.destination))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn poll_stopped_live_publication_error_cleans_runtime_state() {
     let root = TestRoot::new("active-live-publish-error");
     let job_id = JobId(0x99610);

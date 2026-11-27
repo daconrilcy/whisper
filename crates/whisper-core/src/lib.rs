@@ -23,7 +23,7 @@ pub mod ports;
 
 pub use application::{
     AppCommand, AppFacade, AppView, Application, ApplicationError, CommandIdentity,
-    DirectCapturePhase, DirectEnginePhase, ImportApplication,
+    DirectCapturePhase, DirectEnginePhase, ImportApplication, QueueFailureNotice,
 };
 pub use compute_policy::{BackendAttempt, BackendDecision, ComputePolicy, ComputePolicyError};
 pub use domain::{

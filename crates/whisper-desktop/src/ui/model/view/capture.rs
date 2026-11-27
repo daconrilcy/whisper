@@ -26,8 +26,67 @@ impl<A: Application> DesktopApp<A> {
             self.automatic_draft_error = None;
         }
 
-        ui.separator();
-        ui.label("Captures Parakeet — session actuelle");
+        let selected = self.selected_parakeet_capture.and_then(|identity| {
+            captures
+                .iter()
+                .find(|capture| (capture.identity.job_id, capture.identity.generation) == identity)
+        });
+        let summary = selected.map_or_else(|| "session actuelle".to_owned(), capture_summary);
+        if let Some(capture) = selected.filter(|capture| {
+            matches!(
+                capture.capture_state,
+                whisper_core::ports::ParakeetCaptureViewState::Capturing
+                    | whisper_core::ports::ParakeetCaptureViewState::Finalizing
+            )
+        }) {
+            self.capture_live_transcript_ui(ui, capture);
+        }
+        if let Some(capture) = selected.filter(|capture| {
+            !matches!(
+                capture.capture_state,
+                whisper_core::ports::ParakeetCaptureViewState::Capturing
+                    | whisper_core::ports::ParakeetCaptureViewState::Finalizing
+            )
+        }) {
+            collapse_capture_details_once(ui, capture);
+        }
+        egui::CollapsingHeader::new(format!("Captures Parakeet — {summary}"))
+            .id_salt("parakeet_capture_details")
+            .default_open(false)
+            .show(ui, |ui| self.capture_details_panel(ui, &captures));
+    }
+
+    fn capture_live_transcript_ui(
+        &self,
+        ui: &mut egui::Ui,
+        capture: &whisper_core::ports::ParakeetCaptureView,
+    ) {
+        if capture.confirmed_segments.is_empty() && capture.provisional_text.is_none() {
+            return;
+        }
+        ui.group(|ui| {
+            ui.strong("Transcription micro en direct");
+            egui::ScrollArea::vertical()
+                .max_height(120.0)
+                .show(ui, |ui| {
+                    for segment in &capture.confirmed_segments {
+                        ui.label(segment.text.as_str());
+                    }
+                    if let Some(text) = capture.provisional_text.as_deref() {
+                        if let Some(text) = provisional_without_confirmed_prefix(capture, text) {
+                            ui.colored_label(egui::Color32::YELLOW, "En cours — non confirmé");
+                            ui.label(text);
+                        }
+                    }
+                });
+        });
+    }
+
+    fn capture_details_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        captures: &[whisper_core::ports::ParakeetCaptureView],
+    ) {
         for capture in captures.iter().rev() {
             let identity = (capture.identity.job_id, capture.identity.generation);
             let name = capture
@@ -166,16 +225,16 @@ impl<A: Application> DesktopApp<A> {
         if let Some(final_view) = final_view {
             ui.label(match final_view.status {
                 whisper_core::ports::AutomaticFinalTranscriptionStatus::Pending => {
-                    "Brouillon final en attente"
+                    "Transcription finale en attente"
                 }
                 whisper_core::ports::AutomaticFinalTranscriptionStatus::Running => {
-                    "Brouillon final en cours — non vérifié"
+                    "Transcription finale en cours — non vérifiée"
                 }
                 whisper_core::ports::AutomaticFinalTranscriptionStatus::ProducedUnverified => {
-                    "Brouillon final disponible — à relire"
+                    "Transcription finale publiée — à relire"
                 }
                 whisper_core::ports::AutomaticFinalTranscriptionStatus::FailedOrUnavailable => {
-                    "Brouillon final indisponible"
+                    "Transcription finale indisponible"
                 }
             });
             if final_view.status == whisper_core::ports::AutomaticFinalTranscriptionStatus::Running
@@ -199,12 +258,16 @@ impl<A: Application> DesktopApp<A> {
                 && path_is_file(&final_view.txt_path)
                 && path_is_file(&final_view.srt_path);
             if final_files_ready && let Some(path) = path_if_file(&final_view.txt_path) {
-                copyable_path(ui, "TXT automatique — non vérifié", path);
+                copyable_path(ui, "TXT publié — à relire", path);
             }
             if final_files_ready && let Some(path) = path_if_file(&final_view.srt_path) {
-                copyable_path(ui, "SRT automatique — non vérifié", path);
+                copyable_path(ui, "SRT publié — à relire", path);
             }
-            if final_files_ready && ui.button("Lire le brouillon final — à relire").clicked() {
+            if final_files_ready
+                && ui
+                    .button("Lire la transcription finale — à relire")
+                    .clicked()
+            {
                 match std::fs::read_to_string(&final_view.txt_path) {
                     Ok(text) => {
                         self.automatic_draft_cache = Some((
@@ -216,8 +279,9 @@ impl<A: Application> DesktopApp<A> {
                         self.selected_capture_text = CaptureTextSelection::AutomaticDraft;
                     }
                     Err(error) => {
-                        self.automatic_draft_error =
-                            Some(format!("Lecture du brouillon impossible : {error}"))
+                        self.automatic_draft_error = Some(format!(
+                            "Lecture de la transcription finale impossible : {error}"
+                        ))
                     }
                 }
             }
@@ -259,7 +323,7 @@ impl<A: Application> DesktopApp<A> {
                 && ui
                     .selectable_label(
                         self.selected_capture_text == CaptureTextSelection::AutomaticDraft,
-                        "Brouillon final — non vérifié",
+                        "Transcription finale — à relire",
                     )
                     .clicked()
             {
@@ -283,8 +347,9 @@ impl<A: Application> DesktopApp<A> {
                             ))
                         }
                         Err(error) => {
-                            self.automatic_draft_error =
-                                Some(format!("Lecture du brouillon impossible : {error}"))
+                            self.automatic_draft_error = Some(format!(
+                                "Lecture de la transcription finale impossible : {error}"
+                            ))
                         }
                     }
                 }
@@ -329,7 +394,7 @@ impl<A: Application> DesktopApp<A> {
                 }
             }
             CaptureTextSelection::AutomaticDraft => {
-                ui.label("Brouillon final automatique — non vérifié, à relire");
+                ui.label("Transcription finale publiée — non vérifiée, à relire");
                 let expected = final_view
                     .map(|view| view.txt_path.as_str())
                     .unwrap_or_default();
@@ -349,4 +414,46 @@ impl<A: Application> DesktopApp<A> {
             ui.colored_label(egui::Color32::YELLOW, error);
         }
     }
+}
+
+fn collapse_capture_details_once(
+    ui: &egui::Ui,
+    capture: &whisper_core::ports::ParakeetCaptureView,
+) {
+    let header_id = ui.make_persistent_id("parakeet_capture_details");
+    let applied_id = header_id.with((
+        "collapsed_after_capture",
+        capture.identity.job_id,
+        capture.identity.generation,
+    ));
+    let already_applied = ui
+        .ctx()
+        .data(|data| data.get_temp::<bool>(applied_id).unwrap_or(false));
+    if already_applied {
+        return;
+    }
+    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        header_id,
+        false,
+    );
+    state.set_open(false);
+    state.store(ui.ctx());
+    ui.ctx().data_mut(|data| data.insert_temp(applied_id, true));
+}
+
+fn capture_summary(capture: &whisper_core::ports::ParakeetCaptureView) -> String {
+    use whisper_core::ports::AutomaticFinalTranscriptionStatus as Status;
+
+    let status = capture
+        .automatic_final
+        .as_ref()
+        .map(|final_view| match final_view.status {
+            Status::Pending => "résultat en attente",
+            Status::Running => "transcription en cours",
+            Status::ProducedUnverified => "transcription publiée, à relire",
+            Status::FailedOrUnavailable => "transcription indisponible",
+        })
+        .unwrap_or_else(|| capture_state_label(capture.capture_state));
+    status.to_owned()
 }

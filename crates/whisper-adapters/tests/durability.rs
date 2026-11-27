@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use whisper_adapters::{
     queue_store::{QueueStatus, QueueStore},
@@ -5,7 +6,7 @@ use whisper_adapters::{
 };
 use whisper_core::{
     ComputeChoice, Generation, JobConfig, JobId, LanguageChoice,
-    ports::{ImportQueueStatus, ImportRequest},
+    ports::{ImportQueueIntent, ImportQueueStatus, ImportRequest},
 };
 
 fn request(job: u128, source: &str) -> ImportRequest {
@@ -26,25 +27,12 @@ fn request(job: u128, source: &str) -> ImportRequest {
     }
 }
 
-#[test]
-fn queue_ack_replays_fifo_and_running_work_recovers_without_launch() {
-    let root = std::env::temp_dir().join(format!(
-        "whisper-l02-queue-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let source_path = root.join("source.mp3");
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(&source_path, b"source stays intact").unwrap();
-    let source_before = std::fs::read(&source_path).unwrap();
-    let mut first = request(1, &source_path.to_string_lossy());
-    first.destination = root.to_string_lossy().into_owned();
-    let mut second = request(2, "two.wav");
-    second.destination = root.to_string_lossy().into_owned();
-    let mut queue = QueueStore::open(&root).unwrap();
+fn recover_running_queue_after_partial_tail(
+    root: &Path,
+    first: ImportRequest,
+    second: ImportRequest,
+) -> QueueStore {
+    let mut queue = QueueStore::open(root).unwrap();
     let mut unidentified = request(9, "unidentified.mp3");
     unidentified.source_sha256 = None;
     assert!(queue.enqueue(unidentified).is_err());
@@ -75,13 +63,19 @@ fn queue_ack_replays_fifo_and_running_work_recovers_without_launch() {
         .write_all(b"{\"op\":\"upsert\",\"version\":")
         .unwrap();
 
-    let restored = recovery::scan(&root).unwrap();
+    let restored = recovery::scan(root).unwrap();
     assert_eq!(restored.queue[0].status, ImportQueueStatus::Interrupted);
-    assert_eq!(restored.queue[1].status, ImportQueueStatus::AwaitingChoice);
-    let reopened = QueueStore::open(&root).unwrap();
+    assert_eq!(
+        restored.queue[0].intent,
+        Some(ImportQueueIntent::Transcribe)
+    );
+    assert!(restored.queue[0].intent_order.is_some());
+    assert_eq!(restored.queue[1].status, ImportQueueStatus::Imported);
+    assert_eq!(restored.queue[1].intent, None);
+    let reopened = QueueStore::open(root).unwrap();
     assert_eq!(reopened.entries(), restored.queue);
     assert_eq!(
-        recovery::scan(&root).unwrap(),
+        recovery::scan(root).unwrap(),
         restored,
         "recovery scan is idempotent"
     );
@@ -89,9 +83,40 @@ fn queue_ack_replays_fifo_and_running_work_recovers_without_launch() {
         std::fs::read(&queue_path).unwrap().ends_with(b"\n"),
         "an unacknowledged partial tail is removed before the next durable append"
     );
-    let mut queue = QueueStore::open(&root).unwrap();
+    QueueStore::open(root).unwrap()
+}
+
+#[test]
+fn queue_ack_replays_fifo_and_running_work_recovers_without_launch() {
+    let root = std::env::temp_dir().join(format!(
+        "whisper-l02-queue-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let source_path = root.join("source.mp3");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(&source_path, b"source stays intact").unwrap();
+    let source_before = std::fs::read(&source_path).unwrap();
+    let mut first = request(1, &source_path.to_string_lossy());
+    first.destination = root.to_string_lossy().into_owned();
+    let mut second = request(2, "two.wav");
+    second.destination = root.to_string_lossy().into_owned();
+    let mut queue = recover_running_queue_after_partial_tail(&root, first, second);
+    let first_entry = queue.entries()[0].clone();
     let mut resumed_request = first_entry.request.clone();
     resumed_request.generation = resumed_request.generation.next().unwrap();
+    queue
+        .set_intent(
+            first_entry.request.job_id,
+            first_entry.request.generation,
+            Some(ImportQueueIntent::ResumeInterrupted {
+                generation: resumed_request.generation,
+            }),
+        )
+        .unwrap();
     let resumed = queue
         .resume_interrupted(
             first_entry.request.job_id,
@@ -140,8 +165,12 @@ fn resume_validation_rejects_later_fifo_row_without_advancing_any_generation() {
     let mut second = request(32, "second.wav");
     second.destination = root.to_string_lossy().into_owned();
     let mut queue = QueueStore::open(&root).unwrap();
-    let first_entry = queue.enqueue(first.clone()).unwrap();
-    let second_entry = queue.enqueue(second.clone()).unwrap();
+    let first_entry = queue
+        .enqueue_with_intent(first.clone(), Some(ImportQueueIntent::Transcribe))
+        .unwrap();
+    let second_entry = queue
+        .enqueue_with_intent(second.clone(), Some(ImportQueueIntent::Transcribe))
+        .unwrap();
     queue
         .set_status(first.job_id, first.generation, QueueStatus::Interrupted)
         .unwrap();
@@ -150,6 +179,26 @@ fn resume_validation_rejects_later_fifo_row_without_advancing_any_generation() {
         .unwrap();
     let mut later_generation = second.clone();
     later_generation.generation = second.generation.next().unwrap();
+    let mut first_next = first.clone();
+    first_next.generation = first.generation.next().unwrap();
+    queue
+        .set_intent(
+            first.job_id,
+            first.generation,
+            Some(ImportQueueIntent::ResumeInterrupted {
+                generation: first_next.generation,
+            }),
+        )
+        .unwrap();
+    queue
+        .set_intent(
+            second.job_id,
+            second.generation,
+            Some(ImportQueueIntent::ResumeInterrupted {
+                generation: later_generation.generation,
+            }),
+        )
+        .unwrap();
     let before_refusal = queue.entries();
     assert!(
         queue
@@ -167,8 +216,6 @@ fn resume_validation_rejects_later_fifo_row_without_advancing_any_generation() {
         "FIFO refusal creates no pending generation"
     );
 
-    let mut first_next = first.clone();
-    first_next.generation = first.generation.next().unwrap();
     queue
         .validate_resume(first.job_id, first.generation, &first_next)
         .unwrap();

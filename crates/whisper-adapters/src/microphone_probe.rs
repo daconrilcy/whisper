@@ -13,7 +13,8 @@ use rustfft::{FftPlanner, num_complex::Complex};
 use whisper_core::{
     Generation, JobId,
     microphone_level::{
-        GainRevision, LevelMeasurement, MeterLevel, MicrophoneMeter, MicrophoneSpectrum,
+        GainRevision, LevelMeasurement, MICROPHONE_SPECTRUM_BIN_COUNT,
+        MICROPHONE_SPECTRUM_FFT_SIZE, MeterLevel, MicrophoneMeter, MicrophoneSpectrum,
         MicrophoneSpectrumUpdate, SpectrumBin, monotonic_millis, monotonic_millis_at,
     },
 };
@@ -24,6 +25,9 @@ use crate::capture::ProbeAudioBlock;
 mod publication_hold_tests;
 #[cfg(test)]
 mod retry_epoch_regression;
+#[cfg(test)]
+#[path = "microphone_probe/tests.rs"]
+mod spectrum_tests;
 
 const PROBE_QUEUE_BLOCKS: usize = 4;
 const MAX_BLOCK_DURATION_MS: u64 = 20;
@@ -124,10 +128,8 @@ impl MicrophoneSpectrumReader {
                 self.visible = true;
                 let source_identity = probe.source_identity.clone()?;
                 let convert = |density: &SpectralDensity| {
-                    density
-                        .bins
-                        .iter()
-                        .copied()
+                    aggregate_spectrum_bands(&density.bins)?
+                        .into_iter()
                         .map(SpectrumBin::from_power)
                         .collect::<Option<Vec<_>>>()
                 };
@@ -187,6 +189,31 @@ impl MicrophoneSpectrumReader {
         self.last_epoch = Some(epoch);
         None
     }
+}
+
+fn aggregate_spectrum_bands(bins: &[f64]) -> Option<Vec<f64>> {
+    let nyquist_bin = (MICROPHONE_SPECTRUM_FFT_SIZE / 2) as usize;
+    if bins.len() != nyquist_bin + 1 || bins.iter().any(|power| !power.is_finite() || *power < 0.0)
+    {
+        return None;
+    }
+    let nyquist = nyquist_bin as f64;
+    (0..MICROPHONE_SPECTRUM_BIN_COUNT)
+        .map(|band| {
+            let start = band as f64 * nyquist / MICROPHONE_SPECTRUM_BIN_COUNT as f64;
+            let end = (band + 1) as f64 * nyquist / MICROPHONE_SPECTRUM_BIN_COUNT as f64;
+            let (weighted_power, covered_width) = bins.iter().enumerate().fold(
+                (0.0, 0.0),
+                |(power_sum, width_sum), (index, power)| {
+                    let bin_start = (index as f64 - 0.5).max(0.0);
+                    let bin_end = (index as f64 + 0.5).min(nyquist);
+                    let width = (end.min(bin_end) - start.max(bin_start)).max(0.0);
+                    (power_sum + power * width, width_sum + width)
+                },
+            );
+            (covered_width > 0.0).then_some(weighted_power / covered_width)
+        })
+        .collect()
 }
 
 #[derive(Clone)]

@@ -1,4 +1,11 @@
 use super::*;
+mod rollback;
+
+#[derive(Clone, Copy)]
+struct ResumeSideEffects {
+    source_binding_transferred: bool,
+    admission_added: bool,
+}
 
 pub(in crate::worker_ipc) enum RecoveryEffect {
     Return,
@@ -15,7 +22,7 @@ impl ImportRuntime {
         let id = (request.job_id, request.generation);
         let inspected_catalog = match self.inspect_resume_queue(&previous, &request) {
             Ok(snapshot) => snapshot,
-            Err(message) => return resume_refusal(events, id, message),
+            Err(message) => return self.refuse_interrupted_resume(&previous, id, events, message),
         };
         let Some((previous, request)) =
             reconfirm_interrupted_publication(previous, request, events)
@@ -24,11 +31,16 @@ impl ImportRuntime {
         };
         let plan = match self.prepare_resume_execution(&previous, request, inspected_catalog, id) {
             Ok(plan) => plan,
-            Err(message) => return resume_refusal(events, id, message),
+            Err(message) => return self.refuse_interrupted_resume(&previous, id, events, message),
         };
-        let source_binding_transferred = match self.transfer_resume_binding(&previous, &plan) {
-            Ok(transferred) => transferred,
-            Err(message) => return resume_refusal(events, id, message),
+        if let Err(message) =
+            crate::archive::ArchiveStore::verify_resume_preflight(&previous, &plan.durable_request)
+        {
+            return self.refuse_interrupted_resume(&previous, id, events, message);
+        }
+        let resume_side_effects = match self.transfer_resume_binding(&previous, &plan) {
+            Ok(side_effects) => side_effects,
+            Err(message) => return self.refuse_interrupted_resume(&previous, id, events, message),
         };
         match self.resume_archive(&previous, &plan, id) {
             Ok(resumed) => {
@@ -42,15 +54,49 @@ impl ImportRuntime {
                 RecoveryEffect::Continue(Ok(()))
             }
             Err(error) => {
-                let error = self.restore_resume_binding_after_error(
+                let error = self.recover_failed_resume(
                     &previous,
                     &plan.durable_request,
-                    source_binding_transferred,
+                    resume_side_effects,
+                    events,
                     error,
                 );
                 RecoveryEffect::Continue(Err((id.0, id.1, error)))
             }
         }
+    }
+
+    fn refuse_interrupted_resume(
+        &mut self,
+        previous: &ImportRequest,
+        id: (JobId, Generation),
+        events: &mut VecDeque<ImportEvent>,
+        message: String,
+    ) -> RecoveryEffect {
+        let resumed_generation = id.1;
+        let queue_result =
+            crate::queue_store::QueueStore::open(&previous.destination).and_then(|mut queue| {
+                let restored = queue.refuse_interrupted_resume(
+                    previous.job_id,
+                    previous.generation,
+                    resumed_generation,
+                )?;
+                Ok(restored.map(|_| queue.entries()))
+            });
+        let message = match queue_result {
+            Ok(Some(queue)) => {
+                events.push_back(ImportEvent::QueueForDestination {
+                    destination: previous.destination.clone(),
+                    queue,
+                });
+                message
+            }
+            Ok(None) => message,
+            Err(error) => {
+                format!("{message}; queue resume refusal could not be persisted: {error}")
+            }
+        };
+        resume_refusal(events, id, message)
     }
 
     fn inspect_resume_queue(
@@ -178,10 +224,58 @@ impl ImportRuntime {
         &mut self,
         previous: &ImportRequest,
         plan: &ResumeExecutionPlan,
-    ) -> Result<bool, String> {
+    ) -> Result<ResumeSideEffects, String> {
+        let capture_admission_added =
+            if let Some(registry_root) = self.snapshot_registry_root.clone() {
+                crate::worker_ipc::runtime::register_resumed_unified_capture_admission(
+                    &registry_root,
+                    previous,
+                    &plan.durable_request,
+                )?
+            } else {
+                None
+            };
+        if let Some(admission_added) = capture_admission_added {
+            self.wait_for_resume_transfer_test_gate(admission_added);
+            return Ok(ResumeSideEffects {
+                source_binding_transferred: false,
+                admission_added,
+            });
+        }
         let transferred = self.transfer_resume_source_binding(previous, &plan.durable_request)?;
-        #[cfg(test)]
-        if transferred && let Some(gate) = self.controlled_resume_binding_transfer_gate.take() {
+        let admission_added = if transferred
+            && let Some(registry_root) = self.snapshot_registry_root.clone()
+        {
+            match self.record_source_admission_with_outcome(&registry_root, &plan.durable_request) {
+                Ok(added) => added,
+                Err(error) => {
+                    let rollback =
+                        self.restore_resume_source_binding(previous, &plan.durable_request);
+                    return Err(match rollback {
+                        Ok(()) => error,
+                        Err(rollback_error) => {
+                            format!(
+                                "{error}; source binding rollback also failed: {rollback_error}"
+                            )
+                        }
+                    });
+                }
+            }
+        } else {
+            false
+        };
+        self.wait_for_resume_transfer_test_gate(transferred || admission_added);
+        Ok(ResumeSideEffects {
+            source_binding_transferred: transferred,
+            admission_added,
+        })
+    }
+
+    #[cfg(test)]
+    fn wait_for_resume_transfer_test_gate(&mut self, side_effect_visible: bool) {
+        if side_effect_visible
+            && let Some(gate) = self.controlled_resume_binding_transfer_gate.take()
+        {
             let (released, changed) = &*gate;
             let mut released = released
                 .lock()
@@ -196,8 +290,10 @@ impl ImportRuntime {
                 "test must observe the transferred binding before archive resume continues"
             );
         }
-        Ok(transferred)
     }
+
+    #[cfg(not(test))]
+    fn wait_for_resume_transfer_test_gate(&mut self, _side_effect_visible: bool) {}
 
     fn resume_archive(
         &self,
@@ -239,24 +335,6 @@ impl ImportRuntime {
             prefix,
             queue: queue.entries(),
         })
-    }
-
-    fn restore_resume_binding_after_error(
-        &mut self,
-        previous: &ImportRequest,
-        durable_request: &ImportRequest,
-        source_binding_transferred: bool,
-        error: String,
-    ) -> String {
-        if !source_binding_transferred {
-            return error;
-        }
-        match self.restore_resume_source_binding(previous, durable_request) {
-            Ok(()) => error,
-            Err(rollback_error) => {
-                format!("{error}; rollback source binding failed: {rollback_error}")
-            }
-        }
     }
 
     fn publish_resumed_import(

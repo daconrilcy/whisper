@@ -246,6 +246,31 @@ impl ArchiveStore {
         )
     }
 
+    pub(super) fn prepare_inner_with_segmented_identity_and_publication_lock(
+        &mut self,
+        request: ImportRequest,
+        executable_model_path: Option<&str>,
+        qualification: Option<ArchiveQualificationKey>,
+        identity: Option<([u8; 32], u64)>,
+        destination: &Path,
+    ) -> Result<ImportRequest, String> {
+        if let Some((sha, samples)) = identity {
+            Self::verify_segmented_capture_files(
+                Path::new(&request.source_path),
+                &hex(&sha),
+                samples,
+            )?;
+        }
+        self.prepare_inner_impl(
+            request,
+            executable_model_path,
+            qualification,
+            None,
+            identity,
+            Some(destination),
+        )
+    }
+
     fn prepare_inner_impl(
         &mut self,
         mut request: ImportRequest,

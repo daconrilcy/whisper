@@ -2,6 +2,7 @@ use super::*;
 
 impl<P: ImportIoPort> ImportApplication<P> {
     pub(super) fn poll_once(&mut self) -> Result<(), ApplicationError> {
+        self.retry_automatic_final_history_refresh();
         self.retry_pending_unified_capture_segments()?;
         if !self.retry_pending_segment()? {
             self.update_close_ready();

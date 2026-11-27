@@ -2,16 +2,346 @@ use super::{
     ArchiveStore, CleanupObject, CleanupPlan, CleanupTarget, Path, PathBuf, ReplacementCleanupInfo,
     fs, io, write_replace_synced,
 };
+use super::{hex, sha256_file};
+
+#[cfg(windows)]
+pub(crate) struct CascadeTargetHandles {
+    ancestors: Vec<(
+        crate::windows_file_identity::FileIdentity,
+        crate::windows_file_identity::VerifiedFile,
+    )>,
+    objects: Vec<Option<crate::windows_file_identity::VerifiedFile>>,
+    container: Option<crate::windows_file_identity::VerifiedFile>,
+}
+#[cfg(not(windows))]
+pub(crate) struct CascadeTargetHandles;
+#[cfg(windows)]
+mod cascade_verification;
 mod execution;
 mod proofs;
+#[cfg(windows)]
+mod sidecars;
 pub(super) use execution::run_cleanup_plan_locked;
 use execution::safe_cleanup_path;
 use proofs::recover_published_cleanup_successor;
+#[cfg(all(test, windows))]
+pub(in crate::archive) use proofs::relative_to_root;
 pub(super) use proofs::{attach_empty_container_proofs, capture_cleanup_target};
 #[cfg(windows)]
 pub(super) use proofs::{capture_cleanup_file, capture_successor_files, identity_snapshot};
 
+mod removed_manifest;
+pub(in crate::archive) use removed_manifest::proves_removed_inactive_manifest;
+
+#[cfg(windows)]
+fn preflight_cascade_container(
+    root: &Path,
+    target: &mut super::CleanupTarget,
+) -> Result<Option<crate::windows_file_identity::VerifiedFile>, String> {
+    use crate::windows_file_identity::{FileIdentity, VerifiedFile};
+    let Some(container) = target.container.as_mut() else {
+        return Ok(None);
+    };
+    if !container.owned || container.removed {
+        return Ok(None);
+    }
+    let path = safe_cleanup_path(root, &container.relative_path)?;
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            container.removed = true;
+            container.removal_intent = false;
+            container.error = Some("absence observée au préflight".into());
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(format!(
+                "StorageUnavailable: préflight du conteneur {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(format!(
+            "CleanupIdentityChanged: conteneur remplacé: {}",
+            path.display()
+        ));
+    }
+    let expected = FileIdentity {
+        volume_serial: container.identity.volume_serial,
+        file_id: container.identity.file_id,
+        is_directory: true,
+    };
+    let handle = VerifiedFile::open_cascade(&path, true)?;
+    handle.verify(&expected)?;
+    Ok(Some(handle))
+}
+
 impl ArchiveStore {
+    pub(crate) fn attach_cascade_container_proofs(
+        root: &Path,
+        catalog: &[whisper_core::ports::PublishedImport],
+        selected: &[whisper_core::ports::TreatmentIdentity],
+        targets: &mut [super::CleanupTarget],
+    ) -> Result<(), String> {
+        attach_empty_container_proofs(root, catalog, selected, targets)
+    }
+
+    pub(crate) fn release_cascade_ancestor_handles(handles: &mut [CascadeTargetHandles]) {
+        #[cfg(windows)]
+        for target in handles {
+            target.ancestors.clear();
+        }
+        #[cfg(not(windows))]
+        let _ = handles;
+    }
+
+    pub(crate) fn capture_cascade_target(
+        root: &Path,
+        candidate: &whisper_core::ports::PublishedImport,
+    ) -> Result<super::CleanupTarget, String> {
+        capture_cleanup_target(root, candidate)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn capture_incomplete_cascade_target(
+        root: &Path,
+        candidate: &super::ArchiveEntry,
+    ) -> Result<super::CleanupTarget, String> {
+        proofs::capture_incomplete_cascade_target(root, candidate)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn preflight_cascade_target(
+        root: &Path,
+        target: &mut super::CleanupTarget,
+    ) -> Result<CascadeTargetHandles, String> {
+        use crate::windows_file_identity::{FileIdentity, VerifiedFile};
+        let mut ancestors = Vec::with_capacity(target.ancestors.len());
+        for ancestor in &target.ancestors {
+            if target.container.as_ref().is_some_and(|container| {
+                container.relative_path == ancestor.relative_path && container.removed
+            }) {
+                continue;
+            }
+            let path = safe_cleanup_path(root, &ancestor.relative_path)?;
+            let expected = FileIdentity {
+                volume_serial: ancestor.identity.volume_serial,
+                file_id: ancestor.identity.file_id,
+                is_directory: true,
+            };
+            let handle = VerifiedFile::open_cascade(&path, true)?;
+            handle.verify(&expected)?;
+            ancestors.push((expected, handle));
+        }
+        let mut objects = Vec::with_capacity(target.objects.len());
+        for object in &mut target.objects {
+            if !object.owned || object.removed {
+                objects.push(None);
+                continue;
+            }
+            let path = safe_cleanup_path(root, &object.relative_path)?;
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    object.removed = true;
+                    object.removal_intent = false;
+                    object.error = Some("absence observée au préflight".into());
+                    objects.push(None);
+                    continue;
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "StorageUnavailable: préflight {}: {error}",
+                        path.display()
+                    ));
+                }
+            };
+            if metadata.file_type().is_symlink()
+                || metadata.is_dir() != object.identity.is_directory
+            {
+                return Err(format!(
+                    "CleanupIdentityChanged: cible remplacée: {}",
+                    path.display()
+                ));
+            }
+            let expected = FileIdentity {
+                volume_serial: object.identity.volume_serial,
+                file_id: object.identity.file_id,
+                is_directory: object.identity.is_directory,
+            };
+            let mut handle = VerifiedFile::open_cascade(&path, expected.is_directory)?;
+            handle.verify(&expected)?;
+            if let Some(sha) = object.sha256.as_deref()
+                && !handle.sha256()?.eq_ignore_ascii_case(sha)
+            {
+                return Err(format!(
+                    "CleanupIdentityChanged: contenu remplacé: {}",
+                    path.display()
+                ));
+            }
+            objects.push(Some(handle));
+        }
+        let container = preflight_cascade_container(root, target)?;
+        Ok(CascadeTargetHandles {
+            ancestors,
+            objects,
+            container,
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn delete_cascade_object(
+        root: &Path,
+        target: &mut super::CleanupTarget,
+        index: usize,
+        handles: &mut CascadeTargetHandles,
+    ) -> Result<(), String> {
+        use crate::windows_file_identity::FileIdentity;
+        for (identity, handle) in &handles.ancestors {
+            handle.verify(identity)?;
+        }
+        let object = target
+            .objects
+            .get_mut(index)
+            .ok_or_else(|| "CleanupCorrupt: index objet hors limites".to_owned())?;
+        if !object.owned || object.removed {
+            return Ok(());
+        }
+        let directory = object.identity.is_directory;
+        let path = safe_cleanup_path(root, &object.relative_path)?;
+        let handle = handles
+            .objects
+            .get_mut(index)
+            .and_then(Option::take)
+            .ok_or_else(|| {
+                format!(
+                    "CleanupIdentityChanged: handle prévalidé absent: {}",
+                    path.display()
+                )
+            })?;
+        if directory
+            && fs::read_dir(&path)
+                .map_err(|error| {
+                    format!("StorageUnavailable: inspecter le dossier conservé: {error}")
+                })?
+                .next()
+                .is_some()
+        {
+            object.owned = false;
+            object.removed = true;
+            object.removal_intent = false;
+            object.error = Some("éléments non ciblés conservés dans ce dossier".into());
+            return Ok(());
+        }
+        let identity = FileIdentity {
+            volume_serial: object.identity.volume_serial,
+            file_id: object.identity.file_id,
+            is_directory: directory,
+        };
+        handle.mark_delete(&identity, object.sha256.as_deref())?;
+        object.removed = true;
+        object.removal_intent = false;
+        object.error = None;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn delete_cascade_container(
+        root: &Path,
+        target: &mut super::CleanupTarget,
+        handles: &mut CascadeTargetHandles,
+    ) -> Result<(), String> {
+        use crate::windows_file_identity::FileIdentity;
+        let Some(container) = target.container.as_mut() else {
+            return Ok(());
+        };
+        if !container.owned || container.removed {
+            return Ok(());
+        }
+        let path = safe_cleanup_path(root, &container.relative_path)?;
+        match fs::read_dir(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                container.removed = true;
+                container.removal_intent = false;
+                container.error = None;
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(format!(
+                    "StorageUnavailable: inspecter le conteneur ciblé {}: {error}",
+                    path.display()
+                ));
+            }
+            Ok(mut entries) => {
+                if entries
+                    .next()
+                    .transpose()
+                    .map_err(|error| {
+                        format!("StorageUnavailable: lire le conteneur ciblé: {error}")
+                    })?
+                    .is_some()
+                {
+                    container.owned = false;
+                    container.removal_intent = false;
+                    container.error = Some("éléments non ciblés conservés dans ce dossier".into());
+                    return Ok(());
+                }
+            }
+        }
+        let identity = FileIdentity {
+            volume_serial: container.identity.volume_serial,
+            file_id: container.identity.file_id,
+            is_directory: true,
+        };
+        let handle = handles.container.take().ok_or_else(|| {
+            format!(
+                "CleanupIdentityChanged: handle prévalidé du conteneur absent: {}",
+                path.display()
+            )
+        })?;
+        handle.mark_delete(&identity, None)?;
+        container.removed = true;
+        container.removal_intent = false;
+        container.error = None;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn preflight_cascade_target(
+        _root: &Path,
+        _target: &mut super::CleanupTarget,
+    ) -> Result<CascadeTargetHandles, String> {
+        Err("Unsupported: le préflight cascade nécessite les handles Windows".into())
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn verify_cascade_target(
+        _root: &Path,
+        _target: &mut super::CleanupTarget,
+    ) -> Result<(), String> {
+        Err("Unsupported: la revalidation nécessite les handles Windows".into())
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn delete_cascade_object(
+        _root: &Path,
+        _target: &mut super::CleanupTarget,
+        _index: usize,
+        _handles: &mut CascadeTargetHandles,
+    ) -> Result<(), String> {
+        Err("Unsupported: la cascade nécessite les handles d’identité Windows".into())
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn delete_cascade_container(
+        _root: &Path,
+        _target: &mut super::CleanupTarget,
+        _handles: &mut CascadeTargetHandles,
+    ) -> Result<(), String> {
+        Err("Unsupported: la cascade nécessite les handles d’identité Windows".into())
+    }
+
     pub fn replacement_cleanups(root: &Path) -> Result<Vec<ReplacementCleanupInfo>, String> {
         let directory = cleanup_plans_path(root);
         if !directory.exists() {

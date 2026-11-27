@@ -1,5 +1,9 @@
 use super::*;
 
+#[cfg(test)]
+#[path = "../tests/history_projection.rs"]
+mod history_projection;
+
 pub(in crate::worker_ipc) enum PreflightResult {
     Duplicate(Box<DuplicateImportPrompt>),
     Queued {
@@ -184,7 +188,20 @@ pub(in crate::worker_ipc) fn unix_time_ms() -> u64 {
 }
 
 pub(in crate::worker_ipc) fn scan_archive_history(root: &Path) -> Vec<ArchiveHistoryItem> {
-    let entries = match ArchiveStore::scan(root) {
+    scan_archive_history_from_entries(root, ArchiveStore::scan(root))
+}
+
+pub(in crate::worker_ipc) fn scan_archive_history_read_only(
+    root: &Path,
+) -> Vec<ArchiveHistoryItem> {
+    scan_archive_history_from_entries(root, ArchiveStore::scan_read_only(root))
+}
+
+fn scan_archive_history_from_entries(
+    root: &Path,
+    entries: Result<Vec<crate::archive::ArchiveEntry>, String>,
+) -> Vec<ArchiveHistoryItem> {
+    let entries = match entries {
         Ok(entries) => entries,
         Err(message) => {
             return vec![ArchiveHistoryItem {
@@ -192,6 +209,11 @@ pub(in crate::worker_ipc) fn scan_archive_history(root: &Path) -> Vec<ArchiveHis
                 generation: Generation::first(),
                 complete: false,
                 source_sha256: String::new(),
+                source_path: None,
+                text_path: None,
+                display_name: None,
+                first_sentence_preview: None,
+                output_directory: None,
                 diagnostic: Some(format!("StorageCorrupt: {message}")),
                 live_recovery: None,
             }];
@@ -205,39 +227,106 @@ pub(in crate::worker_ipc) fn scan_archive_history(root: &Path) -> Vec<ArchiveHis
                 generation: Generation::first(),
                 complete: false,
                 source_sha256: String::new(),
+                source_path: None,
+                text_path: None,
+                display_name: None,
+                first_sentence_preview: None,
+                output_directory: None,
                 diagnostic: Some(error),
                 live_recovery: None,
             }];
         }
     };
-    entries
+    let (display_names, metadata_warning) = match crate::archive::read_history_display_names(root) {
+        Ok(names) => (names, None),
+        Err(message) => (std::collections::HashMap::new(), Some(message)),
+    };
+    let mut history: Vec<_> = entries
         .into_iter()
-        .map(|item| ArchiveHistoryItem {
-            job_id: item.job_id,
-            generation: item.generation,
-            complete: item.complete,
-            source_sha256: item.source_sha256,
-            diagnostic: item.diagnostic.or_else(|| {
-                if item.publication_recovery {
-                    Some(
-                        "Recoverable: publication R11 complète, en attente d'activation explicite"
-                            .into(),
-                    )
-                } else {
-                    item.export_basename
-                        .as_ref()
-                        .map(|base| format!("Export: {base}"))
-                }
-            }),
-            live_recovery: recoveries
+        .map(|item| {
+            let key = crate::archive::HistoryMetadataKey {
+                job_id: item.job_id,
+                generation: item.generation,
+                source_sha256: item.source_sha256.to_ascii_lowercase(),
+            };
+            let display_name = display_names.get(&key).cloned();
+            let artifacts = crate::archive::history_artifacts(root, &item);
+            let live_recovery = recoveries
                 .iter()
                 .find(|recovery| {
                     recovery.request.job_id == item.job_id
                         && recovery.request.generation == item.generation
                 })
-                .cloned(),
+                .cloned();
+            let mut history = archive_history_item(item, live_recovery);
+            history.display_name = display_name;
+            history.text_path = artifacts.text_path;
+            history.output_directory = artifacts.output_directory;
+            history.first_sentence_preview = artifacts.first_sentence_preview;
+            history
         })
-        .collect()
+        .collect();
+    if let Some(warning) = metadata_warning {
+        attach_history_metadata_warning(&mut history, &warning);
+    }
+    history
+}
+
+pub(in crate::worker_ipc) fn attach_history_metadata_warning(
+    history: &mut Vec<ArchiveHistoryItem>,
+    warning: &str,
+) {
+    let message = format!(
+        "Les noms personnalisés n’ont pas pu être lus; l’historique reste disponible : {warning}"
+    );
+    if let Some(item) = history.first_mut() {
+        item.diagnostic = Some(match item.diagnostic.take() {
+            Some(previous) => format!("{previous} · {message}"),
+            None => message,
+        });
+    } else {
+        history.push(ArchiveHistoryItem {
+            job_id: JobId(0),
+            generation: Generation::first(),
+            complete: false,
+            source_sha256: String::new(),
+            source_path: None,
+            text_path: None,
+            display_name: None,
+            first_sentence_preview: None,
+            output_directory: None,
+            diagnostic: Some(message),
+            live_recovery: None,
+        });
+    }
+}
+
+pub(in crate::worker_ipc) fn archive_history_item(
+    item: crate::archive::ArchiveEntry,
+    live_recovery: Option<whisper_core::ports::LiveRecoveryInfo>,
+) -> ArchiveHistoryItem {
+    ArchiveHistoryItem {
+        job_id: item.job_id,
+        generation: item.generation,
+        complete: item.complete,
+        source_sha256: item.source_sha256,
+        source_path: item.source_path,
+        text_path: item.text_path,
+        display_name: None,
+        first_sentence_preview: None,
+        output_directory: None,
+        diagnostic: item.diagnostic.or_else(|| {
+            if item.publication_recovery {
+                Some(
+                    "Recoverable: publication R11 complète, en attente d'activation explicite"
+                        .into(),
+                )
+            } else {
+                None
+            }
+        }),
+        live_recovery,
+    }
 }
 
 pub(in crate::worker_ipc) fn queued_request_identity_matches(
@@ -245,6 +334,15 @@ pub(in crate::worker_ipc) fn queued_request_identity_matches(
     requested: &ImportRequest,
     same_model: bool,
 ) -> bool {
+    if durable.is_model_unbound() {
+        return durable.job_id == requested.job_id
+            && durable.generation == requested.generation
+            && durable.source_path == requested.source_path
+            && durable.source_sha256 == requested.source_sha256
+            && durable.source_samples == requested.source_samples
+            && durable.destination == requested.destination
+            && !requested.is_model_unbound();
+    }
     if durable == requested {
         return true;
     }

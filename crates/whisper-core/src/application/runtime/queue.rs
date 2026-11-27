@@ -1,5 +1,9 @@
 use super::*;
 
+mod history;
+mod history_actions;
+mod scheduling;
+
 impl<P: ImportIoPort> ImportApplication<P> {
     pub(super) fn handle_queue_event(
         &mut self,
@@ -7,14 +11,20 @@ impl<P: ImportIoPort> ImportApplication<P> {
     ) -> Result<bool, ApplicationError> {
         match event {
             ImportEvent::History(_)
+            | ImportEvent::HistoryForDestination { .. }
+            | ImportEvent::HistoryTreatmentRemoved { .. }
+            | ImportEvent::HistoryScanCompleted { .. }
+            | ImportEvent::HistoryDisplayNameUpdated { .. }
+            | ImportEvent::CascadeRemovalUpdated(_)
+            | ImportEvent::CascadeRemovalPreparationFailed { .. }
             | ImportEvent::ReplacementCleanups(_)
             | ImportEvent::SourceSnapshotRecoveryInspected(_)
             | ImportEvent::SourceSnapshotRecoveryCompleted { .. } => {
                 self.handle_history_event(event)
             }
-            ImportEvent::Queue(_) | ImportEvent::QueueAdmission { .. } => {
-                self.handle_queue_admission_event(event)
-            }
+            ImportEvent::Queue(_)
+            | ImportEvent::QueueAdmission { .. }
+            | ImportEvent::QueueForDestination { .. } => self.handle_queue_admission_event(event),
             ImportEvent::DuplicateImportFound(prompt) => {
                 self.handle_duplicate_event(prompt);
                 Ok(true)
@@ -24,92 +34,6 @@ impl<P: ImportIoPort> ImportApplication<P> {
         }
     }
 
-    fn handle_history_event(&mut self, event: &ImportEvent) -> Result<bool, ApplicationError> {
-        match event {
-            ImportEvent::History(history) => {
-                self.view.history = history.clone();
-                self.view.history_scan_pending = false;
-                return Ok(true);
-            }
-            ImportEvent::ReplacementCleanups(cleanups) => {
-                self.view.replacement_cleanups = cleanups.clone();
-                return Ok(true);
-            }
-            ImportEvent::SourceSnapshotRecoveryInspected(candidates) => {
-                if candidates.is_empty() {
-                    self.view.source_snapshot_recovery = None;
-                    self.view.message = Some(
-                        "Inspection terminée : aucune copie audio retenue récupérable.".into(),
-                    );
-                } else {
-                    self.view.source_snapshot_recovery = Some(candidates.clone());
-                    self.view.message = Some(
-                        "Inspection terminée : vérifiez les copies conservées avant toute récupération.".into(),
-                    );
-                }
-                return Ok(true);
-            }
-            ImportEvent::SourceSnapshotRecoveryCompleted {
-                freed,
-                candidates,
-                error,
-            } => {
-                self.view.source_snapshot_recovery = None;
-                self.view.source_snapshot_recovery_available = false;
-                let protected_count = candidates
-                    .iter()
-                    .filter(|candidate| !candidate.recoverable)
-                    .count();
-                let protected = candidates
-                    .iter()
-                    .filter(|candidate| !candidate.recoverable)
-                    .take(4)
-                    .map(|candidate| {
-                        candidate.reason.as_deref().map_or_else(
-                            || {
-                                format!(
-                                    "Job {:032x}/génération {} : protégé",
-                                    candidate.job_id.0,
-                                    candidate.generation.get()
-                                )
-                            },
-                            |reason| {
-                                format!(
-                                    "Job {:032x}/génération {} : {reason}",
-                                    candidate.job_id.0,
-                                    candidate.generation.get()
-                                )
-                            },
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                let mut message = if let Some(error) = error {
-                    format!("La récupération a échoué : {error}")
-                } else if *freed > 0 {
-                    format!(
-                        "{freed} copie(s) audio retenue(s) récupérée(s). Vous pouvez relancer l’import."
-                    )
-                } else if candidates.is_empty() {
-                    "Aucune copie audio retenue récupérable.".into()
-                } else {
-                    "Aucune copie sûre n’a été libérée.".into()
-                };
-                if !protected.is_empty() {
-                    message.push_str(" Copies protégées conservées : ");
-                    message.push_str(&protected.join(" ; "));
-                    let omitted = protected_count.saturating_sub(protected.len());
-                    if omitted > 0 {
-                        message.push_str(&format!(" ; et {omitted} autre(s) copie(s) protégée(s)"));
-                    }
-                }
-                self.view.message = Some(message);
-                return Ok(true);
-            }
-            _ => {}
-        }
-        Ok(false)
-    }
-
     fn handle_queue_admission_event(
         &mut self,
         event: &ImportEvent,
@@ -117,70 +41,204 @@ impl<P: ImportIoPort> ImportApplication<P> {
         match event {
             ImportEvent::Queue(queue) => {
                 self.view.queue_scan_pending = false;
+                let acknowledged_terminal = self.acknowledge_terminal_queue_status(queue);
+                let acknowledged_intent =
+                    self.view
+                        .pending_queue_intents
+                        .iter()
+                        .any(|(job_id, generation, intent)| {
+                            !self.pending_admission_acks.contains(&CommandIdentity {
+                                job_id: *job_id,
+                                generation: *generation,
+                            }) && queue.iter().any(|entry| {
+                                entry.request.job_id == *job_id
+                                    && entry.request.generation == *generation
+                                    && entry.status == ImportQueueStatus::Waiting
+                                    && entry.intent == Some(*intent)
+                            })
+                        });
                 let acknowledged = self
                     .pending_enqueues
                     .iter()
                     .filter(|identity| {
-                        queue.iter().any(|entry| {
-                            entry.request.job_id == identity.job_id
-                                && entry.request.generation == identity.generation
-                        })
+                        !self.pending_admission_acks.contains(identity)
+                            && queue.iter().any(|entry| {
+                                entry.request.job_id == identity.job_id
+                                    && entry.request.generation == identity.generation
+                            })
                     })
                     .count();
                 self.pending_enqueues.retain(|identity| {
-                    !queue.iter().any(|entry| {
-                        entry.request.job_id == identity.job_id
-                            && entry.request.generation == identity.generation
-                    })
+                    self.pending_admission_acks.contains(identity)
+                        || !queue.iter().any(|entry| {
+                            entry.request.job_id == identity.job_id
+                                && entry.request.generation == identity.generation
+                        })
                 });
+                self.view
+                    .pending_queue_intents
+                    .retain(|(job_id, generation, _)| {
+                        self.pending_admission_acks.contains(&CommandIdentity {
+                            job_id: *job_id,
+                            generation: *generation,
+                        }) || !queue.iter().any(|entry| {
+                            entry.request.job_id == *job_id
+                                && entry.request.generation == *generation
+                        })
+                    });
                 if acknowledged > 0 {
                     self.view.message = Some(format!(
-                        "{acknowledged} import(s) ajouté(s) à la file durable. Choisissez Traiter pour les démarrer."
+                        "File durable mise à jour ({acknowledged} demande(s) confirmée(s))."
                     ));
                 }
                 self.view.queued_jobs = queue.len();
                 self.view.queue = queue.clone();
                 self.close_queue_removals.retain(|identity| {
                     queue.iter().any(|entry| {
-                        (entry.request.job_id, entry.request.generation)
-                            == (identity.job_id, identity.generation)
+                        entry.request.job_id == identity.job_id
+                            && entry.request.generation == identity.generation
+                            && entry.status == ImportQueueStatus::Waiting
+                            && entry.intent.is_some()
                     })
                 });
                 self.drive_close_queue_removals()?;
+                if acknowledged_intent || acknowledged_terminal {
+                    self.schedule_next_queue_intent()?;
+                }
+                return Ok(true);
+            }
+            ImportEvent::QueueForDestination { destination, queue } => {
+                if self
+                    .queue_destination
+                    .as_deref()
+                    .is_some_and(|selected| history::same_destination(selected, destination))
+                {
+                    return self.handle_queue_admission_event(&ImportEvent::Queue(queue.clone()));
+                }
                 return Ok(true);
             }
             ImportEvent::QueueAdmission {
                 submitted_job_id,
                 submitted_generation,
+                admitted_job_id,
+                admitted_generation,
                 queue,
-            } => {
-                self.view.queue_scan_pending = false;
-                let submitted = CommandIdentity {
-                    job_id: *submitted_job_id,
-                    generation: *submitted_generation,
-                };
-                let acknowledged = self.pending_enqueues.contains(&submitted);
-                self.pending_enqueues
-                    .retain(|identity| *identity != submitted);
-                if acknowledged {
-                    self.view.message = Some(
-                        "Import ajouté à la file durable avec un nouvel identifiant disponible. Choisissez Traiter pour le démarrer.".into(),
-                    );
-                }
-                self.view.queued_jobs = queue.len();
-                self.view.queue = queue.clone();
-                self.close_queue_removals.retain(|identity| {
-                    queue.iter().any(|entry| {
-                        (entry.request.job_id, entry.request.generation)
-                            == (identity.job_id, identity.generation)
-                    })
-                });
-                self.drive_close_queue_removals()?;
-                return Ok(true);
-            }
-            _ => {}
+            } => self.handle_queue_admission_ack(
+                *submitted_job_id,
+                *submitted_generation,
+                *admitted_job_id,
+                *admitted_generation,
+                queue,
+            ),
+            _ => Ok(false),
         }
-        Ok(false)
+    }
+
+    fn handle_queue_admission_ack(
+        &mut self,
+        submitted_job_id: crate::domain::JobId,
+        submitted_generation: crate::domain::Generation,
+        admitted_job_id: crate::domain::JobId,
+        admitted_generation: crate::domain::Generation,
+        queue: &Vec<crate::ports::ImportQueueEntry>,
+    ) -> Result<bool, ApplicationError> {
+        self.view.queue_scan_pending = false;
+        let submitted = CommandIdentity {
+            job_id: submitted_job_id,
+            generation: submitted_generation,
+        };
+        let acknowledged = self.pending_enqueues.contains(&submitted);
+        let submitted_intent = self
+            .view
+            .pending_queue_intents
+            .iter()
+            .find(|(job_id, generation, _)| {
+                *job_id == submitted.job_id && *generation == submitted.generation
+            })
+            .map(|(_, _, intent)| *intent);
+        let admitted = CommandIdentity {
+            job_id: admitted_job_id,
+            generation: admitted_generation,
+        };
+        let admitted_present = queue.iter().any(|entry| {
+            entry.request.job_id == admitted.job_id
+                && entry.request.generation == admitted.generation
+        });
+        let acknowledged = acknowledged && admitted_present;
+        let acknowledged_intent = acknowledged
+            && submitted_intent.is_some_and(|intent| {
+                queue.iter().any(|entry| {
+                    entry.request.job_id == admitted.job_id
+                        && entry.request.generation == admitted.generation
+                        && entry.status == ImportQueueStatus::Waiting
+                        && entry.intent == Some(intent)
+                })
+            });
+        if acknowledged {
+            self.pending_enqueues
+                .retain(|identity| *identity != submitted);
+            self.pending_admission_acks
+                .retain(|identity| *identity != submitted);
+            self.view
+                .pending_queue_intents
+                .retain(|(job_id, generation, _)| {
+                    *job_id != submitted.job_id || *generation != submitted.generation
+                });
+            self.view.message = Some(if submitted == admitted {
+                "Demande ajoutée à la file durable.".into()
+            } else {
+                "Demande ajoutée à la file durable sous un nouvel identifiant disponible.".into()
+            });
+        }
+        self.view.queued_jobs = queue.len();
+        self.view.queue = queue.clone();
+        self.close_queue_removals.retain(|identity| {
+            queue.iter().any(|entry| {
+                entry.request.job_id == identity.job_id
+                    && entry.request.generation == identity.generation
+                    && entry.status == ImportQueueStatus::Waiting
+                    && entry.intent.is_some()
+            })
+        });
+        self.drive_close_queue_removals()?;
+        if acknowledged_intent {
+            self.schedule_next_queue_intent()?;
+        }
+        Ok(true)
+    }
+
+    fn acknowledge_terminal_queue_status(
+        &mut self,
+        queue: &[crate::ports::ImportQueueEntry],
+    ) -> bool {
+        let Some(identity) = self.active else {
+            return false;
+        };
+        let expected_statuses = match self.view.active_job {
+            Some((job_id, crate::domain::JobState::Complete)) if job_id == identity.job_id => {
+                &[crate::ports::ImportQueueStatus::Published][..]
+            }
+            Some((job_id, crate::domain::JobState::Recoverable)) if job_id == identity.job_id => {
+                &[crate::ports::ImportQueueStatus::Failed][..]
+            }
+            Some((job_id, crate::domain::JobState::Cancelled)) if job_id == identity.job_id => &[
+                crate::ports::ImportQueueStatus::Cancelled,
+                crate::ports::ImportQueueStatus::Failed,
+            ][..],
+            _ => return false,
+        };
+        let acknowledged = queue.iter().any(|entry| {
+            entry.request.job_id == identity.job_id
+                && entry.request.generation == identity.generation
+                && expected_statuses.contains(&entry.status)
+        });
+        if acknowledged {
+            self.active = None;
+            self.request = None;
+            self.stopping = None;
+            self.published_waiting_queue_ack = None;
+        }
+        acknowledged
     }
 
     fn handle_duplicate_event(&mut self, prompt: &crate::ports::DuplicateImportPrompt) {
@@ -200,6 +258,14 @@ impl<P: ImportIoPort> ImportApplication<P> {
             self.view.progress = None;
         }
         self.view.duplicate_import_prompt = Some(prompt.clone());
+        self.view.duplicate_import_intent = self
+            .view
+            .pending_queue_intents
+            .iter()
+            .find(|(job_id, generation, _)| {
+                *job_id == prompt.request.job_id && *generation == prompt.request.generation
+            })
+            .map(|(_, _, intent)| *intent);
         self.view.message = None;
     }
 
@@ -228,7 +294,7 @@ impl<P: ImportIoPort> ImportApplication<P> {
                     self.close_queue_removals
                         .retain(|pending| *pending != identity);
                     self.view.message = Some(format!(
-                        "Retrait de l’import {} impossible : {message}. La file est conservée.",
+                        "Suspension de l’import {} impossible : {message}. L’intention est conservée.",
                         job_id.0
                     ));
                     self.update_close_ready();
@@ -246,15 +312,24 @@ impl<P: ImportIoPort> ImportApplication<P> {
     ) -> Result<AppView, ApplicationError> {
         match command {
             AppCommand::ScanHistory { .. }
+            | AppCommand::ScanQueue { .. }
+            | AppCommand::SetHistoryDisplayName { .. }
             | AppCommand::InspectSourceSnapshotRecovery
             | AppCommand::ConfirmSourceSnapshotRecovery
             | AppCommand::CancelSourceSnapshotRecovery => self.handle_history_command(command),
             AppCommand::ResolveLivePublication { .. } | AppCommand::RemoveQueued { .. } => {
                 self.handle_queue_removal_command(command)
             }
-            AppCommand::EnqueueImport { .. } | AppCommand::ResolveDuplicateImport { .. } => {
-                self.handle_enqueue_command(command)
+            AppCommand::PrepareCascadeRemoval { .. }
+            | AppCommand::ConfirmCascadeRemoval { .. }
+            | AppCommand::CancelCascadeRemoval { .. }
+            | AppCommand::RetryCascadeRemoval { .. } => {
+                self.handle_cascade_removal_command(command)
             }
+            AppCommand::EnqueueImport { .. }
+            | AppCommand::ReprocessHistoryTreatment { .. }
+            | AppCommand::DuplicateHistoryAudio { .. }
+            | AppCommand::ResolveDuplicateImport { .. } => self.handle_enqueue_command(command),
             AppCommand::CancelDuplicateImport
             | AppCommand::ResolveImportPublication { .. }
             | AppCommand::ResumeReplacementCleanup { .. } => {
@@ -267,16 +342,62 @@ impl<P: ImportIoPort> ImportApplication<P> {
     fn handle_history_command(&mut self, command: AppCommand) -> Result<AppView, ApplicationError> {
         match command {
             AppCommand::ScanHistory { destination } => {
+                let destination_changed = !self
+                    .history_destination
+                    .as_deref()
+                    .is_some_and(|selected| history::same_destination(selected, &destination));
+                self.submit_history_scan(&destination)
+                    .map_err(|e| self.fail(e))?;
+                if destination_changed {
+                    self.view.history.clear();
+                    self.view.replacement_cleanups.clear();
+                }
+                self.history_destination = Some(destination.clone());
+                self.refresh_history_scan_state(&destination);
+            }
+            AppCommand::ScanQueue { destination } => {
                 self.io
-                    .submit(ImportEffect::ScanHistory {
+                    .submit(ImportEffect::ScanQueue {
                         destination: destination.clone(),
                     })
-                    .map_err(|e| self.fail(e))?;
-                self.io
-                    .submit(ImportEffect::ScanQueue { destination })
-                    .map_err(|e| self.fail(e))?;
-                self.view.history_scan_pending = true;
+                    .map_err(|error| self.fail(error))?;
+                if !self
+                    .queue_destination
+                    .as_deref()
+                    .is_some_and(|selected| history::same_destination(selected, &destination))
+                {
+                    self.view.queue.clear();
+                    self.view.queued_jobs = 0;
+                }
+                self.queue_destination = Some(destination);
                 self.view.queue_scan_pending = true;
+            }
+            AppCommand::SetHistoryDisplayName {
+                destination,
+                job_id,
+                generation,
+                source_sha256,
+                display_name,
+            } => {
+                if destination.trim().is_empty()
+                    || display_name.trim().is_empty()
+                    || !self
+                        .history_destination
+                        .as_deref()
+                        .is_some_and(|selected| history::same_destination(selected, &destination))
+                {
+                    return Err(ApplicationError::InvalidCommand);
+                }
+                self.io
+                    .submit(ImportEffect::SetHistoryDisplayName {
+                        destination,
+                        job_id,
+                        generation,
+                        source_sha256,
+                        display_name,
+                    })
+                    .map_err(|error| self.fail(error))?;
+                self.view.history_scan_pending = true;
             }
             AppCommand::InspectSourceSnapshotRecovery => {
                 self.io
@@ -306,6 +427,82 @@ impl<P: ImportIoPort> ImportApplication<P> {
                 self.view.source_snapshot_recovery = None;
             }
             _ => unreachable!("queue command group already selected"),
+        }
+        Ok(self.view.clone())
+    }
+
+    fn handle_cascade_removal_command(
+        &mut self,
+        command: AppCommand,
+    ) -> Result<AppView, ApplicationError> {
+        match command {
+            AppCommand::PrepareCascadeRemoval { request } => {
+                if self.active.is_some()
+                    || !self.history_destination.as_deref().is_some_and(|selected| {
+                        history::same_destination(selected, &request.target.destination)
+                    })
+                    || !self.view.history.iter().any(|item| {
+                        item.job_id == request.target.job_id
+                            && item.generation == request.target.generation
+                            && item
+                                .source_sha256
+                                .eq_ignore_ascii_case(&request.expected_source_sha256)
+                    })
+                {
+                    return Err(ApplicationError::InvalidCommand);
+                }
+                let target = request.target.clone();
+                self.io
+                    .submit(ImportEffect::PrepareCascadeRemoval(*request))
+                    .map_err(|error| self.fail(error))?;
+                self.view.cascade_removal = None;
+                self.view.cascade_removal_prepare_target = Some(target);
+                self.view.cascade_removal_prepare_error = None;
+                self.view.message = Some(
+                    "Vérification de la portée et préparation durable de la suppression…".into(),
+                );
+            }
+            AppCommand::ConfirmCascadeRemoval { operation } => {
+                if self.view.cascade_removal.as_ref().is_none_or(|view| {
+                    view.operation != operation
+                        || view.stage != crate::ports::CascadeRemovalStage::AwaitingConfirmation
+                }) {
+                    return Err(ApplicationError::InvalidCommand);
+                }
+                self.io
+                    .submit(ImportEffect::ConfirmCascadeRemoval(operation))
+                    .map_err(|error| self.fail(error))?;
+            }
+            AppCommand::CancelCascadeRemoval { operation } => {
+                if self.view.cascade_removal.as_ref().is_none_or(|view| {
+                    view.operation != operation
+                        || (view.stage != crate::ports::CascadeRemovalStage::AwaitingConfirmation
+                            && !(view.stage == crate::ports::CascadeRemovalStage::Blocked
+                                && !view.can_resume))
+                }) {
+                    return Err(ApplicationError::InvalidCommand);
+                }
+                self.io
+                    .submit(ImportEffect::CancelCascadeRemoval(operation))
+                    .map_err(|error| self.fail(error))?;
+            }
+            AppCommand::RetryCascadeRemoval { operation } => {
+                if self.view.cascade_removal.as_ref().is_none_or(|view| {
+                    view.operation != operation
+                        || !matches!(
+                            view.stage,
+                            crate::ports::CascadeRemovalStage::Blocked
+                                | crate::ports::CascadeRemovalStage::InProgress
+                        )
+                        || !view.can_resume
+                }) {
+                    return Err(ApplicationError::InvalidCommand);
+                }
+                self.io
+                    .submit(ImportEffect::RetryCascadeRemoval(operation))
+                    .map_err(|error| self.fail(error))?;
+            }
+            _ => unreachable!("cascade command group already selected"),
         }
         Ok(self.view.clone())
     }
@@ -359,9 +556,6 @@ impl<P: ImportIoPort> ImportApplication<P> {
     fn handle_enqueue_command(&mut self, command: AppCommand) -> Result<AppView, ApplicationError> {
         match command {
             AppCommand::EnqueueImport { request } => {
-                if self.direct_live && self.active.is_some() {
-                    return Err(ApplicationError::InvalidCommand);
-                }
                 let identity = CommandIdentity {
                     job_id: request.job_id,
                     generation: request.generation,
@@ -373,47 +567,38 @@ impl<P: ImportIoPort> ImportApplication<P> {
                 self.view.message =
                     Some("Vérification de la source et ajout à la file durable en cours…".into());
             }
+            AppCommand::ReprocessHistoryTreatment { operation } => {
+                self.submit_reprocess_history_treatment(*operation)?;
+            }
+            AppCommand::DuplicateHistoryAudio { operation } => {
+                self.submit_duplicate_history_audio(*operation)?;
+            }
             AppCommand::ResolveDuplicateImport { prompt, choice } => {
-                if self.active.is_some() {
-                    return Err(ApplicationError::InvalidCommand);
-                }
-                let identity = CommandIdentity {
-                    job_id: prompt.request.job_id,
-                    generation: prompt.request.generation,
-                };
-                if self.view.duplicate_import_prompt.as_ref() != Some(prompt.as_ref()) {
-                    return Err(ApplicationError::InvalidCommand);
-                }
-                let is_resume_confirmation = prompt.resume_from.is_some();
-                let confirmed_request = prompt.request.clone();
-                self.io
-                    .submit(ImportEffect::ConfirmDuplicateImport { prompt, choice })
-                    .map_err(|e| self.fail(e))?;
-                if is_resume_confirmation {
-                    self.request = Some(confirmed_request);
-                    self.active = Some(identity);
-                    self.stopping = None;
-                    self.next_sequence = 1;
-                    self.pending_persistence = 0;
-                    self.ended_at = None;
-                    self.max_segment_offset = 0;
-                    self.final_source_samples = None;
-                    self.view.active_job = Some((identity.job_id, JobState::Queued));
-                    self.view.active_generation = Some(identity.generation);
-                    self.view.progress = None;
-                } else {
-                    self.pending_enqueues.push(identity);
-                }
-                self.view.duplicate_import_prompt = None;
-                self.view.message = Some(if is_resume_confirmation {
-                    "Confirmation de reprise en cours…".into()
-                } else {
-                    "Confirmation en cours…".into()
-                });
+                self.submit_duplicate_import_confirmation(prompt, choice)?;
             }
             _ => unreachable!("queue command group already selected"),
         }
         Ok(self.view.clone())
+    }
+
+    fn history_operation_is_current(
+        &self,
+        destination: &str,
+        job_id: crate::domain::JobId,
+        generation: crate::domain::Generation,
+        source_sha256: &str,
+        source_path: &str,
+    ) -> bool {
+        self.history_destination
+            .as_deref()
+            .is_some_and(|selected| history::same_destination(selected, destination))
+            && self.view.history.iter().any(|item| {
+                item.complete
+                    && item.job_id == job_id
+                    && item.generation == generation
+                    && item.source_sha256.eq_ignore_ascii_case(source_sha256)
+                    && item.source_path.as_deref() == Some(source_path)
+            })
     }
 
     fn handle_queue_resolution_command(
@@ -431,6 +616,7 @@ impl<P: ImportIoPort> ImportApplication<P> {
                         })
                         .map_err(|error| self.fail(error))?;
                     self.view.duplicate_import_prompt = None;
+                    self.view.duplicate_import_intent = None;
                 }
                 self.view.message = Some("Nouvelle transcription annulée.".into());
             }
@@ -472,5 +658,9 @@ impl<P: ImportIoPort> ImportApplication<P> {
             _ => unreachable!("queue command group already selected"),
         }
         Ok(self.view.clone())
+    }
+
+    pub(super) fn schedule_next_queue_intent(&mut self) -> Result<(), ApplicationError> {
+        self.schedule_next_queue_intent_impl()
     }
 }

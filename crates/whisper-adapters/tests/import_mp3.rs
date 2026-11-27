@@ -217,18 +217,14 @@ fn source_changed_after_queue_admission_is_refused_without_worker_launch() {
     };
     let mut app = ImportApplication::new(AsyncImportIo::start(root.join("no-worker.exe")));
     app.dispatch(AppCommand::EnqueueImport { request }).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let queued = loop {
-        let view = app.dispatch(AppCommand::Refresh).unwrap();
-        if let Some(entry) = view.queue.first() {
-            break entry.request.clone();
-        }
-        assert!(
-            Instant::now() < deadline,
-            "durable queue acknowledgment timed out"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let queued = wait_for_mp3_view(
+        &mut app,
+        |view| !view.queue.is_empty(),
+        "queue acknowledgment",
+    )
+    .queue[0]
+        .request
+        .clone();
     let mut changed = std::fs::read(&source).unwrap();
     changed.push(0);
     std::fs::write(&source, &changed).unwrap();
@@ -236,27 +232,35 @@ fn source_changed_after_queue_admission_is_refused_without_worker_launch() {
         request: queued.clone(),
     })
     .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let view = app.dispatch(AppCommand::Refresh).unwrap();
-        if view
-            .message
-            .as_deref()
-            .is_some_and(|message| message.contains("SourceChanged"))
-        {
-            assert!(
-                view.active_job
-                    .is_some_and(|(_, state)| state == JobState::Recoverable)
-            );
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "source change was not reported: {:?}",
+    wait_for_mp3_view(
+        &mut app,
+        |view| {
+            view.queue.iter().any(|entry| {
+                entry.request.job_id == queued.job_id
+                    && entry.request.generation == queued.generation
+                    && entry.status == whisper_core::ports::ImportQueueStatus::Waiting
+            })
+        },
+        "durable transcription intent",
+    );
+    app.dispatch(AppCommand::ProcessQueued {
+        request: queued.clone(),
+    })
+    .unwrap();
+    let changed_view = wait_for_mp3_view(
+        &mut app,
+        |view| {
             view.message
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+                .as_deref()
+                .is_some_and(|message| message.contains("SourceChanged"))
+        },
+        "source change report",
+    );
+    assert!(
+        changed_view
+            .active_job
+            .is_some_and(|(_, state)| state == JobState::Recoverable)
+    );
     assert_eq!(std::fs::read(&source).unwrap(), changed);
     let history = whisper_adapters::archive::ArchiveStore::scan(&destination).unwrap();
     assert!(history.iter().all(|entry| !entry.complete));
@@ -265,18 +269,28 @@ fn source_changed_after_queue_admission_is_refused_without_worker_launch() {
         generation: queued.generation,
     })
     .unwrap();
+    wait_for_cancelled_tombstone(&mut app, queued.job_id, queued.generation);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn wait_for_mp3_view(
+    app: &mut ImportApplication<AsyncImportIo>,
+    mut ready: impl FnMut(&whisper_core::AppView) -> bool,
+    description: &str,
+) -> whisper_core::AppView {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if app.dispatch(AppCommand::Refresh).unwrap().queue.is_empty() {
-            break;
+        let view = app.dispatch(AppCommand::Refresh).unwrap();
+        if ready(&view) {
+            return view;
         }
         assert!(
             Instant::now() < deadline,
-            "a preparation failure leaves the admitted row removable"
+            "timed out waiting for {description}: {:?}",
+            view.message
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -356,7 +370,13 @@ fn failed_preparation_keeps_durable_row_actionable() {
         }
         assert!(
             Instant::now() < deadline,
-            "preparation failure was not reported"
+            "preparation failure was not reported: message={:?}, active_job={:?}, queue={:?}",
+            view.message,
+            view.active_job,
+            view.queue
+                .iter()
+                .map(|entry| entry.status)
+                .collect::<Vec<_>>()
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -365,18 +385,35 @@ fn failed_preparation_keeps_durable_row_actionable() {
         generation: queued.generation,
     })
     .unwrap();
+    wait_for_cancelled_tombstone(&mut app, queued.job_id, queued.generation);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn wait_for_cancelled_tombstone(
+    app: &mut ImportApplication<AsyncImportIo>,
+    job_id: JobId,
+    generation: Generation,
+) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if app.dispatch(AppCommand::Refresh).unwrap().queue.is_empty() {
-            break;
+        let view = app.dispatch(AppCommand::Refresh).unwrap();
+        if let Some(entry) = view
+            .queue
+            .iter()
+            .find(|entry| entry.request.job_id == job_id && entry.request.generation == generation)
+        {
+            if entry.status == whisper_core::ports::ImportQueueStatus::Cancelled {
+                assert_eq!(entry.intent, None);
+                assert_eq!(entry.intent_order, None);
+                return;
+            }
         }
         assert!(
             Instant::now() < deadline,
-            "preparation-failed row was not removable"
+            "cancelled tombstone was not acknowledged"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

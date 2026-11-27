@@ -1,6 +1,17 @@
 use super::*;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GpuRouteReadiness {
+    Ready,
+    Pending,
+    Unavailable,
+}
+
 mod actions;
 mod observability;
+
+#[cfg(test)]
+pub(in crate::ui::model) use actions::gpu_launch_proof;
+pub(in crate::ui::model) use actions::queued_request_for_processing;
 
 impl<A: Application> DesktopApp<A> {
     pub(in crate::ui::model) fn poll_gpu_probe(&mut self) {
@@ -15,6 +26,8 @@ impl<A: Application> DesktopApp<A> {
                 )),
             });
         if let Some(result) = result {
+            self.gpu_worker_probe_result = Some(result.is_ok());
+            self.startup_compute_follows_probe = false;
             self.gpu_probe = None;
             match result {
                 Ok(()) => {
@@ -85,10 +98,17 @@ impl<A: Application> DesktopApp<A> {
             match event {
                 ModelPreferenceEvent::Initialized {
                     model,
+                    model_origin,
                     startup_compute,
+                    compute_origin,
                     notice,
                 } => {
                     self.startup_preferences_loaded = true;
+                    self.startup_compute_follows_probe = startup_compute
+                        == whisper_core::path_settings::StartupComputePreference::FollowProbe
+                        && !self.compute_choice_touched;
+                    self.automatic_model_selection = !self.selection_touched
+                        && model_origin == whisper_core::path_settings::PreferenceOrigin::Default;
                     self.preference_load_notice = apply_preference_event(
                         &mut self.selection,
                         self.selection_touched,
@@ -97,7 +117,15 @@ impl<A: Application> DesktopApp<A> {
                         &mut self.preference_revision,
                         ModelPreferenceEvent::Initialized {
                             model,
-                            startup_compute,
+                            model_origin,
+                            startup_compute: if compute_origin
+                                == whisper_core::path_settings::PreferenceOrigin::Default
+                            {
+                                whisper_core::path_settings::StartupComputePreference::Auto
+                            } else {
+                                startup_compute
+                            },
+                            compute_origin,
                             notice,
                         },
                     );
@@ -116,7 +144,61 @@ impl<A: Application> DesktopApp<A> {
                 }
             }
         }
+        self.resolve_automatic_model_selection();
         self.request_current_model_inspection();
+    }
+
+    fn resolve_automatic_model_selection(&mut self) {
+        if !self.automatic_model_selection {
+            return;
+        }
+        if self.selection_touched {
+            self.automatic_model_selection = false;
+            return;
+        }
+        let Some(model) = self.selection.model else {
+            return;
+        };
+        let Some(catalog) = self.catalog.as_ref() else {
+            return;
+        };
+        let Some(requests) = self.inspection_requests.as_ref() else {
+            return;
+        };
+        if !requests.model_is_current(model, catalog.generation) {
+            return;
+        }
+        let inspected = catalog.entries.iter().any(|entry| {
+            entry.id == model
+                && entry.availability != whisper_core::model_catalog::ModelAvailability::Uninspected
+        });
+        if !inspected {
+            return;
+        }
+        let selectable = self.model_is_selectable_for_current_compute(model);
+        if selectable {
+            self.automatic_model_selection = false;
+            return;
+        }
+        if self.model_route_is_pending(model) {
+            return;
+        }
+        match model {
+            whisper_core::model_catalog::ModelId::ParakeetTdt06BV3 => {
+                self.selection.model =
+                    Some(whisper_core::model_catalog::ModelId::WhisperLargeV3Turbo);
+                self.selection_notice =
+                    Some("Parakeet indisponible ; vérification de Whisper large-v3-turbo.".into());
+            }
+            whisper_core::model_catalog::ModelId::WhisperLargeV3Turbo => {
+                self.selection.model = None;
+                self.automatic_model_selection = false;
+                self.selection_notice = Some(
+                    "Indisponible : aucun moteur de transcription utilisable n'a été trouvé."
+                        .into(),
+                );
+            }
+        }
     }
 
     fn request_current_model_inspection(&mut self) {
@@ -196,72 +278,106 @@ impl<A: Application> DesktopApp<A> {
         {
             return false;
         }
-        self.projection.as_ref().is_some_and(|projection| {
-            projection
-                .models
-                .iter()
-                .any(|model| model.id == id && model.selectable)
-        })
+        self.model_is_selectable_for_current_compute(id)
     }
 
-    pub(in crate::ui::model) fn dispatch(&mut self, command: AppCommand) -> bool {
-        let requested_compute = command_compute_choice(&command).unwrap_or(self.compute_choice);
-        let gpu_selection_command = matches!(
-            &command,
-            AppCommand::StartImport { .. }
-                | AppCommand::EnqueueImport { .. }
-                | AppCommand::ProcessQueued { .. }
-                | AppCommand::ResumeInterrupted { .. }
-                | AppCommand::StartLive { .. }
-                | AppCommand::StartLiveConfigured { .. }
-                | AppCommand::StartUnifiedLiveConfigured { .. }
-                | AppCommand::StartDirectLiveConfigured { .. }
-        );
-        if gpu_selection_command
-            && let Some((job_id, generation)) = gpu_selection_identity(&command)
+    fn model_is_selectable_for_current_compute(&self, id: ModelId) -> bool {
+        let Some(model) = self.projected_model(id) else {
+            return false;
+        };
+        let Some(routes) = self.route_availability else {
+            return model.selectable;
+        };
+        let cpu_selectable = model.configurations.iter().any(|configuration| {
+            configuration.key.backend == whisper_core::model_catalog::Backend::Cpu
+                && configuration.selectable
+                && routes.has_worker(id, whisper_core::model_catalog::Backend::Cpu)
+        });
+        let gpu_readiness = self.gpu_route_readiness(id, model);
+        if self.startup_compute_follows_probe
+            && self.gpu_probe.is_some()
+            && gpu_readiness == GpuRouteReadiness::Pending
         {
-            let candidate = if requested_compute == ComputeChoice::Cpu {
-                None
+            return false;
+        }
+        match self.compute_choice {
+            ComputeChoice::Auto => cpu_selectable || gpu_readiness == GpuRouteReadiness::Ready,
+            ComputeChoice::Cpu => cpu_selectable,
+            ComputeChoice::Gpu => gpu_readiness == GpuRouteReadiness::Ready,
+        }
+    }
+
+    pub(in crate::ui::model) fn model_route_is_pending(&self, id: ModelId) -> bool {
+        let Some(model) = self.projected_model(id) else {
+            return false;
+        };
+        let gpu_pending = self.gpu_route_readiness(id, model) == GpuRouteReadiness::Pending;
+        if gpu_pending && self.startup_compute_follows_probe && self.gpu_probe.is_some() {
+            return true;
+        }
+        match self.compute_choice {
+            ComputeChoice::Gpu => gpu_pending,
+            ComputeChoice::Auto => {
+                let cpu_worker = self.route_availability.is_some_and(|routes| {
+                    routes.has_worker(id, whisper_core::model_catalog::Backend::Cpu)
+                });
+                let cpu_configuration = model.configurations.iter().any(|configuration| {
+                    configuration.key.backend == whisper_core::model_catalog::Backend::Cpu
+                        && configuration.selectable
+                });
+                (!cpu_worker || !cpu_configuration) && gpu_pending
+            }
+            ComputeChoice::Cpu => false,
+        }
+    }
+
+    fn projected_model(
+        &self,
+        id: ModelId,
+    ) -> Option<&whisper_core::engine_capabilities::ModelOption> {
+        self.projection
+            .as_ref()?
+            .models
+            .iter()
+            .find(|model| model.id == id)
+    }
+
+    fn gpu_route_readiness(
+        &self,
+        id: ModelId,
+        model: &whisper_core::engine_capabilities::ModelOption,
+    ) -> GpuRouteReadiness {
+        let Some(routes) = self.route_availability else {
+            return if model.selectable {
+                GpuRouteReadiness::Ready
             } else {
-                self.gpu_inventory.as_ref().and_then(|inventory| {
-                    let preferred = self.paths.gpu_preference();
-                    match inventory.resolve_selection(requested_compute, preferred) {
-                        SelectionResolution::Candidate(SessionCandidate::Gpu(candidate)) => {
-                            inventory
-                                .runtime_identities()
-                                .iter()
-                                .find(|proof| {
-                                    proof
-                                        .pnp_instance_id
-                                        .eq_ignore_ascii_case(&candidate.identity)
-                                })
-                                .cloned()
-                        }
-                        _ => None,
-                    }
-                })
+                GpuRouteReadiness::Unavailable
             };
-            if let Err(error) = self
-                .application
-                .set_gpu_candidate(job_id, generation, candidate)
-            {
-                self.view.message = Some(format!("Sélection GPU non transmise : {error:?}"));
-                return false;
+        };
+        let gpu_configuration = model.configurations.iter().any(|configuration| {
+            configuration.key.backend == whisper_core::model_catalog::Backend::Gpu
+                && configuration.selectable
+        });
+        if !gpu_configuration || !routes.has_worker(id, whisper_core::model_catalog::Backend::Gpu) {
+            return GpuRouteReadiness::Unavailable;
+        }
+        if id == ModelId::WhisperLargeV3Turbo {
+            if self.gpu_probe.is_some() {
+                return GpuRouteReadiness::Pending;
+            }
+            if self.gpu_worker_probe_result == Some(false) {
+                return GpuRouteReadiness::Unavailable;
             }
         }
-        match self.application.dispatch(command) {
-            Ok(view) => {
-                self.view = view;
-                true
-            }
-            Err(ApplicationError::Failed(message)) => {
-                self.view.message = Some(message);
-                false
-            }
-            Err(error) => {
-                self.view.message = Some(format!("Commande impossible : {error:?}"));
-                false
-            }
+        let Some(inventory) = self.gpu_inventory.as_ref() else {
+            return GpuRouteReadiness::Pending;
+        };
+        match inventory.resolve_selection(ComputeChoice::Gpu, self.paths.gpu_preference()) {
+            SelectionResolution::Candidate(SessionCandidate::Gpu(_)) => GpuRouteReadiness::Ready,
+            SelectionResolution::Waiting(_) => GpuRouteReadiness::Pending,
+            SelectionResolution::Candidate(SessionCandidate::Cpu)
+            | SelectionResolution::CpuFallback { .. }
+            | SelectionResolution::Refused(_) => GpuRouteReadiness::Unavailable,
         }
     }
 
@@ -327,25 +443,29 @@ impl<A: Application> DesktopApp<A> {
                     | whisper_core::ports::UnifiedSessionPhase::Publishing
             )
         });
+        let automatic_final_pending = self.view.parakeet_captures.iter().any(|capture| {
+            capture.automatic_final.as_ref().is_some_and(|final_view| {
+                matches!(
+                    final_view.status,
+                    whisper_core::ports::AutomaticFinalTranscriptionStatus::Pending
+                        | whisper_core::ports::AutomaticFinalTranscriptionStatus::Running
+                )
+            })
+        });
+        let (cascade_confirmation_pending, cascade_execution_pending, cascade_prepare_pending) =
+            self.cascade_pending_states();
         let busy = self.view.microphone_test_active
             || unified_busy
+            || cascade_confirmation_pending
+            || cascade_execution_pending
+            || cascade_prepare_pending
             || (self.view.close_requested && !self.view.close_ready)
             || self
                 .view
                 .active_job
                 .is_some_and(|(_, state)| window_must_remain_open(state));
         let can_enqueue = import_enqueue_enabled(busy);
-        if ui.ctx().input(|input| input.viewport().close_requested()) && busy {
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            if !self.quit_pending && self.request_quit() {
-                self.quit_pending = true;
-                self.view.message = Some(
-                    "Fermeture en attente de l’arrêt coopératif et de la stabilisation du worker."
-                        .into(),
-                );
-            }
-        }
+        self.handle_viewport_close(ui.ctx(), busy);
         let destination = self.paths.destination.trim().to_owned();
         let destination_scan_pending = !destination.is_empty()
             && self.scanned_destination.as_deref() != Some(destination.as_str());
@@ -356,6 +476,10 @@ impl<A: Application> DesktopApp<A> {
             || !self.view.queue.is_empty()
             || destination_scan_pending
             || self.view.history_scan_pending
+            || self.view.history_refresh_work_pending
+            || automatic_final_pending
+            || cascade_execution_pending
+            || cascade_prepare_pending
             || self.view.queue_scan_pending
         {
             ui.ctx()
@@ -374,6 +498,46 @@ impl<A: Application> DesktopApp<A> {
             destination,
             destination_scan_pending,
         )
+    }
+
+    fn cascade_pending_states(&self) -> (bool, bool, bool) {
+        let confirmation = self.view.cascade_removal.as_ref().is_some_and(|view| {
+            view.stage == whisper_core::ports::CascadeRemovalStage::AwaitingConfirmation
+        });
+        let execution =
+            self.view.cascade_removal.as_ref().is_some_and(|view| {
+                view.stage == whisper_core::ports::CascadeRemovalStage::InProgress
+            });
+        (
+            confirmation,
+            execution,
+            self.view.cascade_removal_prepare_target.is_some(),
+        )
+    }
+
+    fn handle_viewport_close(&mut self, context: &egui::Context, busy: bool) {
+        if !context.input(|input| input.viewport().close_requested()) || !busy {
+            return;
+        }
+        context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if let Some(operation) = self
+            .view
+            .cascade_removal
+            .as_ref()
+            .filter(|view| {
+                view.stage == whisper_core::ports::CascadeRemovalStage::AwaitingConfirmation
+            })
+            .map(|view| view.operation)
+        {
+            self.dispatch(AppCommand::CancelCascadeRemoval { operation });
+        }
+        if !self.quit_pending && self.request_quit() {
+            self.quit_pending = true;
+            self.view.message = Some(
+                "Fermeture en attente de l’arrêt coopératif et de la stabilisation du worker."
+                    .into(),
+            );
+        }
     }
 
     fn poll_frame_inputs(&mut self, ui: &mut egui::Ui) {
@@ -432,6 +596,7 @@ pub(in crate::ui::model) fn manual_stop_available(state: JobState) -> bool {
     )
 }
 
+#[cfg(test)]
 pub(in crate::ui::model) use actions::{
     command_compute_choice, gpu_selection_identity, queued_request_for_compute,
 };

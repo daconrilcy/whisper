@@ -1,5 +1,5 @@
 #[test]
-fn queue_effect_scan_and_remove_preserve_remaining_fifo_entry() {
+fn queue_effect_scan_and_remove_preserve_cancelled_entry_and_remaining_fifo_entry() {
     let destination = test_artifact_root("queue-effect-scan-remove");
     fs::create_dir_all(destination.parent().unwrap()).unwrap();
     fs::create_dir(&destination).unwrap();
@@ -54,8 +54,10 @@ fn queue_effect_scan_and_remove_preserve_remaining_fifo_entry() {
             .iter()
             .map(|entry| entry.request.job_id)
             .collect::<Vec<_>>(),
-        vec![second.job_id]
+        vec![first.job_id, second.job_id]
     );
+    assert_eq!(entries[0].status, whisper_core::ports::ImportQueueStatus::Cancelled);
+    assert_eq!(entries[1].request.job_id, second.job_id);
     runtime.effect(
         ImportEffect::ScanQueue {
             destination: first.destination.clone(),
@@ -70,8 +72,9 @@ fn queue_effect_scan_and_remove_preserve_remaining_fifo_entry() {
             .iter()
             .map(|entry| entry.request.job_id)
             .collect::<Vec<_>>(),
-        vec![second.job_id]
+        vec![first.job_id, second.job_id]
     );
+    assert_eq!(entries[0].status, whisper_core::ports::ImportQueueStatus::Cancelled);
     drop(runtime);
     fs::remove_dir_all(destination).unwrap();
 }

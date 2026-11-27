@@ -1,9 +1,112 @@
 use super::*;
 
+mod live_admission;
+#[cfg(test)]
+#[path = "source_binding/tests.rs"]
+mod tests;
+pub(in crate::worker_ipc) use live_admission::register_live_audio_admission;
+pub(in crate::worker_ipc) use live_admission::{
+    register_resumed_unified_capture_admission, register_unified_capture_admission,
+    register_unified_capture_admission_with_outcome,
+};
+
 impl ImportRuntime {
+    pub(super) fn register_unified_capture_admission_if_configured(
+        &self,
+        request: &ImportRequest,
+    ) -> Result<(), String> {
+        if let Some(error) = &self.source_provenance_error {
+            return Err(format!("SourceProvenanceUnavailable: {error}"));
+        }
+        if let Some(registry_root) = self.snapshot_registry_root.as_deref() {
+            return register_unified_capture_admission(registry_root, request);
+        }
+        if self.require_snapshot_registry {
+            return Err(
+                "SourceSnapshotRegistryUnavailable: unified capture settings root is missing"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_source_admission(
+        &mut self,
+        registry_root: &Path,
+        request: &ImportRequest,
+    ) -> Result<(), String> {
+        self.record_source_admission_with_outcome(registry_root, request)
+            .map(|_| ())
+    }
+
+    pub(super) fn record_source_admission_with_outcome(
+        &mut self,
+        registry_root: &Path,
+        request: &ImportRequest,
+    ) -> Result<bool, String> {
+        if let Some(error) = &self.source_provenance_error {
+            return Err(format!("SourceProvenanceUnavailable: {error}"));
+        }
+        let binding = self
+            .source_bindings
+            .get(&(request.job_id, request.generation.get()))
+            .ok_or_else(|| "SourceProvenanceUnavailable: source binding is missing".to_owned())?;
+        let source_sha256 = request
+            .source_sha256
+            .as_ref()
+            .map(format_sha256)
+            .ok_or_else(|| "SourceProvenanceUnavailable: source SHA-256 is missing".to_owned())?;
+        let result = crate::source_provenance::register_admission_with_outcome(
+            registry_root,
+            crate::source_provenance::SourceAdmission {
+                file_identity: binding.original_file_identity().map(str::to_owned),
+                source_file_sha256: Some(format_sha256(&binding.source_sha256())),
+                created_unix_ms: binding.original_created_unix_ms(),
+                creation_after_activation_candidate: false,
+                source_path: binding.original_path().to_owned(),
+                source_sha256,
+                destination: request.destination.clone(),
+                job_id: request.job_id,
+                generation: request.generation,
+            },
+        );
+        match result {
+            Ok(added) => Ok(added),
+            Err(error) => {
+                let cleanup = self.release_source_binding_inner(
+                    request.job_id,
+                    request.generation,
+                    Path::new(&request.destination),
+                );
+                Err(match cleanup {
+                    Ok(()) => error,
+                    Err(cleanup_error) => {
+                        format!("{error}; source binding cleanup also failed: {cleanup_error}")
+                    }
+                })
+            }
+        }
+    }
+
     pub(in crate::worker_ipc) fn ensure_source_binding(
         &mut self,
         request: &mut ImportRequest,
+    ) -> Result<(), String> {
+        self.ensure_source_binding_inner(request, None)
+    }
+
+    pub(in crate::worker_ipc) fn ensure_source_binding_with_admission_guard(
+        &mut self,
+        request: &mut ImportRequest,
+        guard: &crate::source_provenance::SourceAdmissionGuard,
+    ) -> Result<(), String> {
+        self.ensure_source_binding_inner(request, Some(guard))
+    }
+
+    fn ensure_source_binding_inner(
+        &mut self,
+        request: &mut ImportRequest,
+        admission_guard: Option<&crate::source_provenance::SourceAdmissionGuard>,
     ) -> Result<(), String> {
         let Some(registry_root) = self.snapshot_registry_root.clone() else {
             if self.require_snapshot_registry {
@@ -12,6 +115,27 @@ impl ImportRuntime {
             return crate::archive::ArchiveStore::identify_source(request);
         };
         let key = (request.job_id, request.generation.get());
+        // A binding can predate this runtime's cascade preview. Recheck the
+        // durable cross-process reservation whenever the profile requires L6
+        // provenance, even if this runtime already has an in-memory binding.
+        // Legacy callers without the durable registry retain the historical
+        // reuse behavior for an already-bound identity.
+        if self.require_snapshot_registry || !self.source_bindings.contains_key(&key) {
+            if let Some(guard) = admission_guard {
+                crate::source_provenance::ensure_admission_unreserved_with_guard(
+                    guard,
+                    &registry_root,
+                    &request.source_path,
+                    &request.destination,
+                )?;
+            } else {
+                crate::source_provenance::ensure_admission_unreserved(
+                    &registry_root,
+                    &request.source_path,
+                    &request.destination,
+                )?;
+            }
+        }
         if let std::collections::hash_map::Entry::Vacant(entry) = self.source_bindings.entry(key) {
             let binding = crate::source_binding::SourceBinding::acquire(request, &registry_root)?;
             entry.insert(binding);
@@ -319,7 +443,7 @@ impl ImportRuntime {
         result
     }
 
-    fn release_unreserved_unified_capture_binding(
+    fn release_unreserved_source_binding(
         &self,
         job_id: JobId,
         generation: Generation,
@@ -360,7 +484,7 @@ impl ImportRuntime {
                 ));
             }
         }
-        Self::retire_unreserved_unified_capture_binding(
+        Self::retire_unreserved_source_binding(
             registry_root,
             destination,
             &snapshot_dir,
@@ -389,7 +513,7 @@ impl ImportRuntime {
         Ok(found)
     }
 
-    fn retire_unreserved_unified_capture_binding(
+    fn retire_unreserved_source_binding(
         registry_root: &Path,
         destination: &Path,
         snapshot_dir: &Path,
@@ -400,20 +524,15 @@ impl ImportRuntime {
     ) -> Result<(), String> {
         let lock_path = registry_root.join("reprocessing-snapshots.lock");
         let state_path = registry_root.join("reprocessing-snapshots.json");
-        let has_lock_or_state =
-            [lock_path, state_path]
-                .iter()
-                .try_fold(false, |present, path| {
-                    match std::fs::symlink_metadata(path) {
-                        Ok(_) => Ok(true),
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(present),
-                        Err(error) => Err(format!(
-                            "SourceSnapshotRegistryUnavailable: inspect registry file {}: {error}",
-                            path.display()
-                        )),
-                    }
-                })?;
-        if has_lock_or_state {
+        let has_lock = path_exists_strict(&lock_path)?;
+        let has_state = path_exists_strict(&state_path)?;
+        if has_state && !has_lock {
+            return Err(format!(
+                "SourceSnapshotRegistryUnavailable: state exists without its registry lock at {}",
+                lock_path.display()
+            ));
+        }
+        if has_lock {
             crate::source_binding::SourceBinding::retire_for_identity(
                 registry_root,
                 destination,
@@ -434,28 +553,8 @@ impl ImportRuntime {
                 "SourceSnapshotOrphaned: capture identity has snapshot artifacts but the registry is uninitialized".into(),
             );
         }
-        let mut contents = std::fs::read_dir(registry_root).map_err(|error| {
-            format!(
-                "SourceSnapshotRegistryUnavailable: inspect registry root {}: {error}",
-                registry_root.display()
-            )
-        })?;
-        if contents
-            .next()
-            .transpose()
-            .map_err(|error| {
-                format!(
-                    "SourceSnapshotRegistryUnavailable: inspect registry root {}: {error}",
-                    registry_root.display()
-                )
-            })?
-            .is_some()
-        {
-            return Err(format!(
-                "SourceSnapshotRegistryUnavailable: uninitialized registry root {} is not empty",
-                registry_root.display()
-            ));
-        }
+        // The source-provenance admission registry shares this profile root,
+        // but it does not imply that a source snapshot registry was created.
         Ok(())
     }
 
@@ -465,26 +564,10 @@ impl ImportRuntime {
         generation: Generation,
         destination: &Path,
     ) -> Result<(), String> {
-        let session = whisper_core::parakeet_scheduler::SchedulerSession { job_id, generation };
         if let Some(binding) = self.source_bindings.remove(&(job_id, generation.get())) {
             return binding.retire();
         }
-        if self.unified_capture_sessions.contains(&session) {
-            return self.release_unreserved_unified_capture_binding(
-                job_id,
-                generation,
-                destination,
-            );
-        }
-        let Some(registry_root) = self.snapshot_registry_root.as_deref() else {
-            return Ok(());
-        };
-        crate::source_binding::SourceBinding::retire_for_identity(
-            registry_root,
-            destination,
-            job_id,
-            generation,
-        )
+        self.release_unreserved_source_binding(job_id, generation, destination)
     }
 
     pub(in crate::worker_ipc) fn active_snapshot_bindings(&self) -> Vec<(JobId, u64)> {
@@ -562,5 +645,16 @@ impl ImportRuntime {
             }
         }
         Ok(())
+    }
+}
+
+fn path_exists_strict(path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!(
+            "SourceSnapshotRegistryUnavailable: inspect registry file {}: {error}",
+            path.display()
+        )),
     }
 }

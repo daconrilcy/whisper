@@ -217,6 +217,7 @@ impl ImportRuntime {
         &mut self,
         mut prompt: DuplicateImportPrompt,
         choice: DuplicateImportChoice,
+        intent: Option<whisper_core::ports::ImportQueueIntent>,
         events: &mut VecDeque<ImportEvent>,
     ) -> DuplicateEffect {
         if prompt.resume_from.is_some() {
@@ -316,6 +317,11 @@ impl ImportRuntime {
                             request.generation,
                             &queue.entries(),
                         );
+                        let admitted_identity = (request.job_id, request.generation.get());
+                        let submitted_identity = (original.0, original.1.get());
+                        if self.gpu_candidate_admission_conflicts(submitted_identity, admitted_identity, intent) {
+                            return Err("QueueAdmissionIdentityConflict: l’identité admise possède déjà une preuve GPU".into());
+                        }
                         let reservation = if choice == DuplicateImportChoice::CreateNew
                             && self.snapshot_registry_root.is_some()
                         {
@@ -377,7 +383,22 @@ impl ImportRuntime {
                         }
                         binding_key = (request.job_id, request.generation);
                         let admitted = (request.job_id, request.generation);
-                        if let Err(error) = queue.enqueue(request.clone()) {
+                        if let Some(root) = self.snapshot_registry_root.clone()
+                            && let Err(error) = self.record_source_admission(&root, &request)
+                        {
+                            let _ = crate::archive::ArchiveStore::clear_duplicate_reservation(
+                                destination,
+                                request.job_id,
+                                request.generation,
+                            );
+                            let _ = self.release_source_binding(
+                                request.job_id,
+                                request.generation,
+                                destination,
+                            );
+                            return Err(error);
+                        }
+                        if let Err(error) = queue.enqueue_with_intent(request.clone(), intent) {
                             let _ = crate::archive::ArchiveStore::clear_duplicate_reservation(
                                 destination,
                                 request.job_id,
@@ -386,6 +407,11 @@ impl ImportRuntime {
                             let _ = self.release_source_binding(request.job_id, request.generation, destination);
                             return Err(error);
                         }
+                        self.transfer_gpu_candidate_for_admitted_request(
+                            submitted_identity,
+                            admitted_identity,
+                            intent,
+                        );
                         Ok(PreflightResult::Queued {
                             submitted: original,
                             admitted,
@@ -402,15 +428,13 @@ impl ImportRuntime {
                 admitted,
                 entries,
             }) => {
-                if submitted == admitted {
-                    events.push_back(ImportEvent::Queue(entries));
-                } else {
-                    events.push_back(ImportEvent::QueueAdmission {
-                        submitted_job_id: submitted.0,
-                        submitted_generation: submitted.1,
-                        queue: entries,
-                    });
-                }
+                events.push_back(ImportEvent::QueueAdmission {
+                    submitted_job_id: submitted.0,
+                    submitted_generation: submitted.1,
+                    admitted_job_id: admitted.0,
+                    admitted_generation: admitted.1,
+                    queue: entries,
+                });
                 Ok(())
             }
             Err(error) => {
@@ -419,5 +443,35 @@ impl ImportRuntime {
                 Err((submitted.0, submitted.1, error))
             }
         })
+    }
+}
+
+impl ImportRuntime {
+    pub(in crate::worker_ipc) fn gpu_candidate_admission_conflicts(
+        &self,
+        submitted: (JobId, u64),
+        admitted: (JobId, u64),
+        intent: Option<whisper_core::ports::ImportQueueIntent>,
+    ) -> bool {
+        intent == Some(whisper_core::ports::ImportQueueIntent::Transcribe)
+            && admitted != submitted
+            && self.gpu_candidates.contains_key(&admitted)
+    }
+
+    pub(in crate::worker_ipc) fn transfer_gpu_candidate_for_admitted_request(
+        &mut self,
+        submitted: (JobId, u64),
+        admitted: (JobId, u64),
+        intent: Option<whisper_core::ports::ImportQueueIntent>,
+    ) {
+        if intent != Some(whisper_core::ports::ImportQueueIntent::Transcribe)
+            || admitted == submitted
+            || self.gpu_candidates.contains_key(&admitted)
+        {
+            return;
+        }
+        if let Some(candidate) = self.gpu_candidates.remove(&submitted) {
+            self.gpu_candidates.insert(admitted, candidate);
+        }
     }
 }

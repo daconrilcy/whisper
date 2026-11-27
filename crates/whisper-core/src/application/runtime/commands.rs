@@ -26,6 +26,12 @@ impl<P: ImportIoPort> ImportApplication<P> {
                 return self.handle_microphone_test_command(command);
             }
             command @ (AppCommand::ScanHistory { .. }
+            | AppCommand::ScanQueue { .. }
+            | AppCommand::SetHistoryDisplayName { .. }
+            | AppCommand::PrepareCascadeRemoval { .. }
+            | AppCommand::ConfirmCascadeRemoval { .. }
+            | AppCommand::CancelCascadeRemoval { .. }
+            | AppCommand::RetryCascadeRemoval { .. }
             | AppCommand::InspectSourceSnapshotRecovery
             | AppCommand::ConfirmSourceSnapshotRecovery
             | AppCommand::CancelSourceSnapshotRecovery
@@ -48,6 +54,8 @@ impl<P: ImportIoPort> ImportApplication<P> {
                 return self.handle_start_import_command(command);
             }
             command @ (AppCommand::EnqueueImport { .. }
+            | AppCommand::ReprocessHistoryTreatment { .. }
+            | AppCommand::DuplicateHistoryAudio { .. }
             | AppCommand::ResolveDuplicateImport { .. }
             | AppCommand::CancelDuplicateImport
             | AppCommand::ResolveImportPublication { .. }
@@ -80,13 +88,25 @@ impl<P: ImportIoPort> Application for ImportApplication<P> {
             .submit(ImportEffect::SetGpuCandidate {
                 job_id,
                 generation,
-                candidate,
+                candidate: candidate.clone(),
             })
             .map_err(|error| {
                 self.view.message =
                     Some(format!("Sélection GPU non transmise au worker : {error:?}"));
                 ApplicationError::PortUnavailable
-            })
+            })?;
+        if let Some(candidate) = candidate {
+            let key = (job_id, generation.get());
+            if !self.gpu_candidates.contains_key(&key)
+                && self.gpu_candidates.len() >= super::MAX_PARAKEET_CAPTURE_VIEWS
+            {
+                if let Some(oldest) = self.gpu_candidates.keys().next().copied() {
+                    self.gpu_candidates.remove(&oldest);
+                }
+            }
+            self.gpu_candidates.insert(key, Some(candidate));
+        }
+        Ok(())
     }
 
     fn dispatch(&mut self, command: AppCommand) -> Result<AppView, ApplicationError> {
@@ -103,6 +123,7 @@ impl<P: ImportIoPort> Application for ImportApplication<P> {
                 | AppCommand::Quit { .. }
                 | AppCommand::RemoveQueued { .. }
                 | AppCommand::CancelDuplicateImport
+                | AppCommand::CancelCascadeRemoval { .. }
                 | AppCommand::CancelSourceSnapshotRecovery
         );
         if self.view.close_requested && !allowed_while_closing {
@@ -115,6 +136,10 @@ impl<P: ImportIoPort> Application for ImportApplication<P> {
             | AppCommand::ResumeInterrupted { request } => {
                 Some(guard.admit_import(request, crate::model_selection_app::InferencePath::Import))
             }
+            AppCommand::ReprocessHistoryTreatment { operation } => Some(guard.admit_import(
+                &operation.request,
+                crate::model_selection_app::InferencePath::Import,
+            )),
             AppCommand::StartLiveConfigured { request }
             | AppCommand::StartUnifiedLiveConfigured { request }
             | AppCommand::StartDirectLiveConfigured { request } => Some(guard.admit_live(request)),

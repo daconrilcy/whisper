@@ -24,11 +24,27 @@ pub fn apply_startup_preference(
     compute_choice_touched: &mut bool,
     preference: whisper_core::path_settings::StartupComputePreference,
 ) {
-    if !*compute_choice_touched
-        && preference == whisper_core::path_settings::StartupComputePreference::Auto
-    {
-        *compute_choice = ComputeChoice::Auto;
-        *compute_choice_touched = true;
+    if *compute_choice_touched {
+        return;
+    }
+    let choice = match preference {
+        whisper_core::path_settings::StartupComputePreference::Auto => ComputeChoice::Auto,
+        whisper_core::path_settings::StartupComputePreference::Cpu => ComputeChoice::Cpu,
+        whisper_core::path_settings::StartupComputePreference::Gpu => ComputeChoice::Gpu,
+        whisper_core::path_settings::StartupComputePreference::FollowProbe => return,
+    };
+    *compute_choice = choice;
+    *compute_choice_touched = true;
+}
+
+pub fn initial_model_candidate(
+    preferred: Option<ModelId>,
+    origin: whisper_core::path_settings::PreferenceOrigin,
+) -> Option<ModelId> {
+    if origin == whisper_core::path_settings::PreferenceOrigin::Default {
+        Some(ModelId::ParakeetTdt06BV3)
+    } else {
+        preferred
     }
 }
 
@@ -53,10 +69,16 @@ pub fn apply_preference_event(
     match event {
         ModelPreferenceEvent::Initialized {
             model,
+            model_origin,
             startup_compute,
+            compute_origin: _,
             notice,
         } => {
-            apply_initial_model(selection, selection_touched, model);
+            apply_initial_model(
+                selection,
+                selection_touched,
+                initial_model_candidate(model, model_origin),
+            );
             apply_startup_preference(compute_choice, compute_choice_touched, startup_compute);
             notice
         }

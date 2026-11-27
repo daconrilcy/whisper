@@ -3786,6 +3786,7 @@ name = "whisper-adapters"
 version = "0.1.0"
 dependencies = [
  "cpal",
+ "raw-window-handle",
  "rfd",
  "rtrb",
  "rubato",
@@ -3798,6 +3799,7 @@ dependencies = [
  "webrtc-vad",
  "whisper-core",
  "windows",
+ "windows-core",
  "wmi",
 ]
 

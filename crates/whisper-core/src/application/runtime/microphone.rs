@@ -159,6 +159,7 @@ impl<P: ImportIoPort> ImportApplication<P> {
                 self.request = None;
                 self.stopping = None;
                 self.direct_live = false;
+                self.schedule_next_queue_intent()?;
             }
             _ => unreachable!("microphone test event already selected"),
         }
