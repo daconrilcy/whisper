@@ -364,7 +364,7 @@
         }
     }
 
-    
+
 #[test]
 fn terminal_job_state_allows_new_gpu_start_with_candidate_before_start_effect() {
     let model_root = fixture_root("terminal-gpu-restart");
@@ -526,4 +526,3 @@ fn active_job_refuses_interrupted_resume_without_gpu_candidate_effect() {
             .all(|effect| !matches!(effect, ImportEffect::SetGpuCandidate { .. }))
     );
 }
-

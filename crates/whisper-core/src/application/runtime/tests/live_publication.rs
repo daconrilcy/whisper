@@ -242,4 +242,3 @@ fn unified_terminal_releases_capture_and_starts_waiting_import_once() {
 
     assert_queue_request_started_once(&mut app, queued.job_id);
 }
-

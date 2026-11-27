@@ -500,4 +500,3 @@ fn microphone_test_failure_invalidates_its_meter_and_source() {
     assert!(app.view.microphone_source_identity.is_none());
     assert!(app.view.message.as_deref().unwrap().contains("arrêté"));
 }
-

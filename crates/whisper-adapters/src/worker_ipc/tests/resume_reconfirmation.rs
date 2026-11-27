@@ -121,4 +121,3 @@ fn r7_restart_resume_integrates_copy_crash_dialog_queue_and_publication() {
     crate::archive::clear_copy_fallback_publication_cut();
     std::fs::remove_dir_all(root).unwrap();
 }
-
