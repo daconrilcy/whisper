@@ -13,3 +13,4 @@ include!("tests/queue_regressions.rs");
 include!("tests/gpu_badge.rs");
 include!("tests/live_primary_action.rs");
 include!("tests/audio_drop.rs");
+include!("tests/edition_policy.rs");

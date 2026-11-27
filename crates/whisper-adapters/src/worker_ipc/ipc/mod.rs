@@ -10,18 +10,24 @@ use super::EVENTS_PER_STAGE;
 #[cfg(feature = "l01-memory-qualification")]
 use super::support::memory_trace;
 use crate::WorkerTransport;
+use sha2::{Digest, Sha256};
 #[cfg(test)]
 use std::collections::VecDeque;
 use std::{
+    fs::File,
     io::{self, BufRead, BufReader},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+    },
     thread,
     time::Duration,
 };
 use whisper_core::{
     Generation, JobId,
+    cpu_compatibility::CpuProcessRole,
     ipc::{BackendKind, IPC_PROTOCOL_VERSION, IpcEnvelope, WorkerCommand, WorkerEvent},
     ports::PortError,
 };
@@ -52,9 +58,153 @@ pub(super) enum WorkerReaderMessage {
     TransportEnded,
 }
 
+fn spawn_worker_stderr_drain(
+    stderr: std::process::ChildStderr,
+    relay_state: Arc<Mutex<crate::cpu_capabilities::WorkerDiagnosticRelayState>>,
+) {
+    thread::spawn(move || {
+        crate::cpu_capabilities::drain_worker_stderr(BufReader::new(stderr), relay_state, |line| {
+            let _ = crate::cpu_capabilities::queue_forwarded_diagnostic(line.to_vec());
+        });
+    });
+}
+
+struct WorkerImagePin {
+    sha256: [u8; 32],
+    _file: Option<File>,
+}
+
+fn open_gpu_worker_image(path: &Path) -> Option<File> {
+    #[cfg(windows)]
+    {
+        use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+            .ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn spawn_worker_image_hash_reader(image: Option<(File, bool)>) -> Receiver<Option<WorkerImagePin>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let pin = image.and_then(|(file, hold_open)| hash_worker_image(file, hold_open));
+        let _ = sender.send(pin);
+    });
+    receiver
+}
+
+fn hash_worker_image(mut image: File, hold_open: bool) -> Option<WorkerImagePin> {
+    use std::io::Read;
+
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    loop {
+        let count = image.read(&mut buffer).ok()?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Some(WorkerImagePin {
+        sha256: hasher.finalize().into(),
+        _file: hold_open.then_some(image),
+    })
+}
+
+fn worker_image_to_hash(executable: &Path) -> (PathBuf, Option<(File, bool)>) {
+    if executable
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("whisper-worker-gpu.exe"))
+    {
+        return match executable.canonicalize() {
+            Ok(canonical) => {
+                let file = open_gpu_worker_image(&canonical).map(|file| (file, true));
+                (canonical, file)
+            }
+            Err(_) => (executable.to_path_buf(), None),
+        };
+    }
+
+    (
+        executable.to_path_buf(),
+        File::open(executable).ok().map(|file| (file, false)),
+    )
+}
+
+fn spawn_worker_identity_resolver(
+    expected_hash: Receiver<Option<WorkerImagePin>>,
+    trusted_expected_sha256: Option<[u8; 32]>,
+    executable: &Path,
+    pid: u32,
+    relay_state: Arc<Mutex<crate::cpu_capabilities::WorkerDiagnosticRelayState>>,
+) {
+    let executable = executable.to_path_buf();
+    thread::spawn(move || {
+        let image_pin = expected_hash.recv().ok().flatten();
+        let observed_sha256 = image_pin.as_ref().map(|pin| pin.sha256);
+        if let Some(line) = resolve_worker_diagnostic_identity(
+            observed_sha256,
+            trusted_expected_sha256,
+            &executable,
+            pid,
+            &relay_state,
+        ) {
+            let _ = crate::cpu_capabilities::queue_forwarded_diagnostic(line);
+        }
+        drop(image_pin);
+    });
+}
+
+fn resolve_worker_diagnostic_identity(
+    observed_sha256: Option<[u8; 32]>,
+    trusted_expected_sha256: Option<[u8; 32]>,
+    executable: &Path,
+    pid: u32,
+    relay_state: &Arc<Mutex<crate::cpu_capabilities::WorkerDiagnosticRelayState>>,
+) -> Option<Vec<u8>> {
+    let expected_role = executable.file_name().and_then(|name| {
+        if name.eq_ignore_ascii_case("whisper-worker-cpu.exe") {
+            Some(CpuProcessRole::WorkerCpu)
+        } else if name.eq_ignore_ascii_case("whisper-worker-gpu.exe") {
+            Some(CpuProcessRole::WorkerGpu)
+        } else {
+            None
+        }
+    });
+    let expected_sha256 = match expected_role? {
+        CpuProcessRole::WorkerCpu => trusted_expected_sha256?,
+        CpuProcessRole::WorkerGpu => observed_sha256?,
+        CpuProcessRole::Desktop => return None,
+    };
+    let identity = (observed_sha256 == Some(expected_sha256))
+        .then(|| {
+            crate::cpu_capabilities::WorkerDiagnosticIdentity::launched(
+                pid,
+                executable,
+                expected_sha256,
+            )
+        })
+        .flatten();
+    crate::cpu_capabilities::install_worker_diagnostic_identity(relay_state, identity)
+}
+
 impl ChildWorkerTransport {
     pub fn spawn(executable: &Path) -> Result<Self, PortError> {
-        let mut command = Command::new(executable);
+        let trusted_expected_sha256 = crate::cpu_capabilities::expected_cpu_worker_sha256();
+        let (launch_executable, image) = worker_image_to_hash(executable);
+        let expected_image_hash = spawn_worker_image_hash_reader(image);
+        let relay_state = Arc::new(Mutex::new(
+            crate::cpu_capabilities::WorkerDiagnosticRelayState::default(),
+        ));
+        let mut command = Command::new(&launch_executable);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -70,18 +220,16 @@ impl ChildWorkerTransport {
         let stdin = child.stdin.take().ok_or(PortError::Unavailable)?;
         let stdout = child.stdout.take().ok_or(PortError::Unavailable)?;
         let stderr = child.stderr.take().ok_or(PortError::Unavailable)?;
-        // Drain diagnostics so native logging cannot block the worker. Session
-        // readiness is proven only by the correlated typed IPC attestation.
-        thread::spawn(move || {
-            let mut stderr = BufReader::new(stderr);
-            let mut line = Vec::new();
-            while stderr
-                .read_until(b'\n', &mut line)
-                .is_ok_and(|size| size > 0)
-            {
-                line.clear();
-            }
-        });
+        // Drain worker stderr so diagnostics cannot block the worker. Only the
+        // process-local CPU capability record is relayed to the desktop stderr.
+        spawn_worker_identity_resolver(
+            expected_image_hash,
+            trusted_expected_sha256,
+            &launch_executable,
+            child.id(),
+            Arc::clone(&relay_state),
+        );
+        spawn_worker_stderr_drain(stderr, relay_state);
         #[cfg(all(feature = "l01-memory-qualification", windows))]
         let stdin_pipe_handle = {
             use std::os::windows::io::AsRawHandle;
@@ -396,3 +544,6 @@ pub(super) fn read_events(stdout: impl io::Read, tx: SyncSender<WorkerReaderMess
     }
     let _ = tx.send(WorkerReaderMessage::TransportEnded);
 }
+
+#[cfg(test)]
+mod tests;

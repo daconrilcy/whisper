@@ -361,8 +361,10 @@ impl<A: Application> DesktopApp<A> {
                     ui.set_min_height(420.0);
                     self.microphone_settings_ui(ui, busy);
                     self.active_job_ui(ui);
-                    self.render_unified_parakeet_ui(ui);
-                    self.render_parakeet_capture_ui(ui);
+                    if self.parakeet_edition_enabled {
+                        self.render_unified_parakeet_ui(ui);
+                        self.render_parakeet_capture_ui(ui);
+                    }
                 });
                 #[cfg(test)]
                 {
@@ -387,8 +389,10 @@ impl<A: Application> DesktopApp<A> {
             let _microphone = card_frame(frame_style, palette).show(ui, |ui| {
                 self.microphone_settings_ui(ui, busy);
                 self.active_job_ui(ui);
-                self.render_unified_parakeet_ui(ui);
-                self.render_parakeet_capture_ui(ui);
+                if self.parakeet_edition_enabled {
+                    self.render_unified_parakeet_ui(ui);
+                    self.render_parakeet_capture_ui(ui);
+                }
             });
             #[cfg(test)]
             {
