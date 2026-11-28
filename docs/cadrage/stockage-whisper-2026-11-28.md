@@ -141,3 +141,5 @@ La décision du propriétaire dans cette session remplace la mention historique 
 **Contrôle après nettoyage.** L’EXE Windows et les vingt ressources de sa recette correspondent aux empreintes attendues. Le lanceur a été contrôlé en mode `--verifier`. Les DLL natives n’ont pas été reconstruites ; la dernière validation dans la fenêtre reste celle du 27 novembre. [Référence de développement Windows](reference-developpement-windows.md)
 
 [Nettoyage complémentaire des anciens builds et recettes CPU/NVIDIA](nettoyage-builds-recettes-2026-11-28.md)
+
+[Retrait autorisé des derniers témoins historiques et commande de mesure](nettoyage-temoins-cpu-nvidia-2026-11-28.md)
