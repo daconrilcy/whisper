@@ -1,25 +1,36 @@
-Avancée : onze anciens ZIP, 35 fichiers d’une extraction et 90 copies de DLL et modèles ont été retirés sur les 206,73 Gio logiques initiaux.
-Blocage : la revue automatique de Codex a refusé les suppressions récursives des 22 caches et du dossier de temporaires avant exécution par l’agent.
-Décision : le propriétaire a autorisé ces deux retraits ; les commandes et leur périmètre exact figurent ci-dessous.
+Avancée : le dépôt est passé de 206,73 à 103,63 Gio logiques ; 640 027 fichiers ont été retirés.
+Blocage : aucun sur les suppressions autorisées. Les anciens bancs encore référencés demandent un arbitrage avant retrait.
+Décision : conserver les ensembles de développement et de validation identifiés ci-dessous.
 
-# Stockage local de Whisper au 28 novembre 2026
+# Stockage de Whisper après le nettoyage du 28 novembre 2026
 
-Les trois suppressions effectuées par l’agent représentent **50,11 Gio logiques** (53 808 914 144 octets, 136 fichiers). Les deux retraits récursifs autorisés représentent **52,98 Gio logiques** supplémentaires. En les appliquant tous au relevé initial, le dossier atteindrait environ **103,63 Gio logiques**. Cette projection exclut les variations dues aux autres écritures. Après les suppressions de l’agent, les empreintes de l’EXE Windows, de ses vingt ressources et des deux modèles du dépôt ont été revérifiées ; le lanceur a résolu ses chemins en mode `--verifier`.
+| Mesure | Avant | Après |
+|---|---:|---:|
+| Taille logique | 206,73 Gio | **103,63 Gio** |
+| Fichiers ordinaires | 1 153 061 | **513 052** |
+| Espace libre du volume C: lors des relevés | 607,21 Gio | environ 710,55 Gio |
 
-Le relevé initial compte **1 153 061 fichiers**, dont 7 345 chemins suivis par Git au début du relevé. Le parcours a ignoré 931 points de réanalyse Windows et n’a rencontré aucune erreur de lecture. Les tailles sont les longueurs logiques des fichiers. Plusieurs noms peuvent désigner le même contenu physique sur NTFS. L’espace libre sur C: au premier relevé était de 607,21 Gio.
+Les parcours ont examiné le dépôt entier, `.git/` compris, sans suivre les 931 points de réanalyse Windows. Les suppressions contrôlées totalisent **110 696 714 530 octets logiques**. Le recomptage a précédé le dernier commit documentaire, qui ajoute quelques objets Git. Les autres écritures du poste et les liens physiques NTFS expliquent que les variations de taille du dossier et d’espace libre du volume puissent différer.
 
-| Emplacement | Fichiers | Gio logiques | Contenu |
-|---|---:|---:|---|
-| `local/wt/` | 852 239 | 136,13 | Copies des anciens espaces de travail, dont la recette Windows utilisée et des paquets de distribution |
-| `target/` | 245 436 | 45,44 | Sorties et campagnes accumulées, dont les deux caches actifs (9,67 et 0,61 Gio) |
-| `local/wb/` | 5 903 | 9,14 | Banc et références natives, archives de travail et preuves de qualification |
-| `.git/` | 3 306 | 7,08 | Historique Git et objets des branches |
-| `sound example/` | 18 580 | 6,05 | Audios sources et corpus |
-| `models/` | 2 | 2,18 | Modèles Turbo et Parakeet vérifiés |
-| `docs/` | 6 707 | 0,30 | Documentation courante et historique |
-| `native/` | 18 661 | 0,28 | Configuration, références, correctifs et cache pour les builds natifs |
-| `deliverables/` à la racine | 10 | 0,11 | Livrables locaux supplémentaires |
-| `crates/` | 580 | 0,01 | Code des huit crates et tests |
+| Retrait vérifié | Fichiers | Gio logiques |
+|---|---:|---:|
+| Copies Cargo des anciens espaces de travail | 407 971 | 49,10 |
+| Ancienne archive de temporaires UI, dont 30 090 WAV | 231 920 | 3,88 |
+| Anciens ZIP de remise CPU, Dell et Snapdragon | 11 | 23,47 |
+| Extraction P5 déjà contenue dans le ZIP P4 | 35 | 1,52 |
+| Copies de DLL et de modèles dans cinq recettes anciennes | 90 | 25,12 |
+
+## Ce qui occupe encore le dépôt
+
+| Emplacement | Gio logiques | Rôle |
+|---|---:|---|
+| `local/wt/` | 37,68 | Les copies des anciens lots hébergent encore les paquets P4/P7, les prototypes MSIX, la dernière recette Windows et d’autres états historiques. |
+| `target/` | 40,80 | Inclut 9,67 Gio pour la cible Cargo active et 0,61 Gio pour les dépendances actives. Les lots `parakeet-unified` (8,48 Gio) et `refacto-parakeet-live` (3,73 Gio) mélangent vestiges de campagne et éléments de recette. Des tests natifs référencent explicitement `refacto-parakeet-live/p3-workers`. [Références des tests](../../ci/tests-baseline.txt) |
+| `local/wb/` | 9,14 | Dont 7,50 Gio sous `native-qualif/` pour les qualifications natives. |
+| `.git/` | 7,08 | Objets et historique des branches. |
+| `sound example/` | 6,05 | Sources audio et corpus, dont VoxPopuli. |
+| `models/` | 2,18 | Les deux modèles de développement. |
+| `docs/`, `native/`, `deliverables/`, `crates/` | 0,70 au total | Documentation, cache et configurations natives, livrables racine et sources Rust. |
 
 ## Ressources de développement et de distribution retrouvées
 
@@ -28,85 +39,41 @@ Le relevé initial compte **1 153 061 fichiers**, dont 7 345 chemins suivis par 
 - Sous `local/wt/distcpu-l2-reprise/deliverables/`, le ZIP du témoin fonctionnel P4 est dans `distribution-duale-p4-20261121/`. Les deux éditions P7 ont leur ZIP et leur manifeste dans les sous-dossiers `cpu/` et `nvidia/` de `distribution-duale-p7-20261122/`. Les SHA-256 de P4 et des deux paires P7 ont été vérifiés. Le script MSIX CPU actuel exige le chemin exact, le ZIP et le manifeste CPU P7 d’origine. La reprise CPU sous `local/wt/whisper-dual-cpu-r1/deliverables/distribution-duale-p7-r1-20261122/cpu/` a une empreinte différente. [Script d’empaquetage](../../ci/package-msix-cpu.ps1) · [Origine des ZIP](raw/distribution-duale-p7-20261122/rapport-p7-20261122.md) · [Origine du MSIX CPU](bilan-prototype-msix-cpu-20261123.md)
 - Les prototypes MSIX contrôlés par SHA-256 se trouvent sous `local/wt/whisper-msix-cpu-spike/target/parakeet-tests/`, dans `msix-cpu-prototype-20261122/package/` (2,04 Gio) et `msix-nvidia-prototype-20261123/package/` (3,11 Gio). Ils correspondent aux paquets de test P8 et P9. [Passation Store](reprise-publication-store-whisperturbo-20261123.md)
 
-## Retrait autorisé des copies Cargo
+## Caches Cargo et temporaires retirés par le propriétaire
 
-Les 15 copies du cache de dépendances et les 7 copies de la cible de compilation totalisent **407 971 fichiers, 52 725 070 634 octets, soit 49,10 Gio logiques**. L’espace réellement libéré par ce retrait se mesurera après exécution. Le lot conserve les répertoires parents de chaque copie.
+La revue automatique de Codex avait refusé la suppression récursive de ces chemins. Le propriétaire a utilisé PowerShell. Le premier essai sur les caches s’est arrêté avant suppression lors du contrôle d’un parent. Après correction du test `DirectoryInfo`, les 22 cibles ont passé le précontrôle. À la clôture, chacune a été vérifiée absente et les deux caches actifs du dépôt ont été retrouvés. Les 441 archives de registre de `Cargo.lock` avaient été vérifiées par SHA-256 dans le cache actif. Les archives de preuve L7 (28 journaux et leur relevé de ressources) et les deux journaux de la recette de main sont à part sous les dossiers `evidence/` des lots rapatriés. [Contrôles du rapatriement](plan-rapatriement.md)
 
-Le [rapport de rapatriement](plan-rapatriement.md) documente la comparaison SHA-256 des copies d’origine et la sauvegarde séparée des preuves. Le recompte des 22 caches retrouve exactement le total de fichiers et d’octets de ce rapport. Les 28 journaux L7 et leur relevé de ressources se trouvent toujours dans `local/wt/ui-transcriber-impl/evidence/ui-transcriber-l7-20261127/`. Les deux journaux de compilation de l’EXE validé se trouvent dans `local/wt/clippy-corrections-main-integration/evidence/ui-transcriber-recette-main-04eacaae/`. Ces preuves sont hors des caches retirés. Git enregistre un seul espace de travail. La vérification des cibles et de leurs parents a relevé zéro point de réanalyse, et aucun lien symbolique ni jonction du dépôt résolu vers ces cibles. Aucun processus de compilation ou worker utilisateur de ces chemins n’a été identifié.
+<details>
+<summary>Les 22 chemins retirés, relatifs à C:/dev/whisper</summary>
 
-### Commande PowerShell 7 pour le propriétaire
+| Chemin | Fichiers | Octets logiques |
+|---|---:|---:|
+| `local/wt/cadrage-refacto-transcription-clippy/target/cargo-home-shared` | 22 417 | 651 903 927 |
+| `local/wt/cadrage-refacto-transcription-clippy/target/parakeet-tests/cargo-shared` | 5 405 | 3 912 295 141 |
+| `local/wt/clippy-corrections-main-integration/target/cargo-home-shared` | 22 433 | 652 016 587 |
+| `local/wt/clippy-corrections-suivantes/target/cargo-home-shared` | 22 417 | 651 825 324 |
+| `local/wt/clippy-corrections-suivantes/target/parakeet-tests/cargo-shared` | 5 403 | 3 915 293 509 |
+| `local/wt/clippy-frais-20261113/target/cargo-home-shared` | 22 417 | 651 901 329 |
+| `local/wt/clippy-priorites/target/cargo-home-shared` | 22 417 | 651 901 329 |
+| `local/wt/clippy-priorites/target/parakeet-tests/cargo-shared` | 6 786 | 5 446 545 732 |
+| `local/wt/clippy-structure-parakeet-sessions/target/cargo-home-shared` | 22 417 | 651 825 324 |
+| `local/wt/cpu-distribution-design-plan/target/cargo-home-shared` | 22 417 | 651 920 410 |
+| `local/wt/cs/target/cargo-home-shared` | 22 417 | 651 825 324 |
+| `local/wt/distcpu/target/cargo-home-shared` | 22 417 | 651 920 410 |
+| `local/wt/distcpu-l2-reprise/target/cargo-home-shared` | 22 433 | 651 992 348 |
+| `local/wt/distcpu-l2-reprise/target/parakeet-tests/cargo-shared` | 8 347 | 6 342 165 877 |
+| `local/wt/reduc-adapters-tests/target/cargo-home-shared` | 44 834 | 1 303 650 648 |
+| `local/wt/reduc-adapters-tests/target/parakeet-tests/cargo-shared` | 4 537 | 4 973 407 149 |
+| `local/wt/refacto-reprise-import/target/cargo-home-shared` | 22 417 | 651 901 329 |
+| `local/wt/refacto-reprise-import/target/parakeet-tests/cargo-shared` | 5 405 | 3 913 921 654 |
+| `local/wt/ui-transcriber-impl/target/cargo-home-shared` | 22 433 | 652 045 259 |
+| `local/wt/ui-transcriber-impl/target/parakeet-tests/cargo-shared` | 13 336 | 13 791 017 500 |
+| `local/wt/whisper-dual-cpu-r1/target/cargo-home-shared` | 22 433 | 651 897 262 |
+| `local/wt/whisper-msix-cpu-spike/target/cargo-home-shared` | 22 433 | 651 897 262 |
 
-Exécuter le bloc dans PowerShell 7, avec les compilations et recettes arrêtées. La première colonne énumère les chemins exacts relatifs à `C:\dev\whisper`, la deuxième le nombre de fichiers et la troisième la taille en octets. Le bloc contrôle **toute la liste avant la première suppression**, refuse un lien ou une jonction dans les arbres examinés et affiche chaque retrait. En cas de différence avec le relevé, il s’arrête pour permettre la vérification du chemin signalé. Le premier essai du propriétaire s’est arrêté avant suppression sur le test du répertoire parent. Le test corrigé utilise le type .NET `DirectoryInfo`. Toute la partie de contrôle du bloc corrigé a été exécutée avec succès pour les 22 cibles.
+</details>
 
-```powershell
-& {
-    $ErrorActionPreference = 'Stop'
-    $repo = (Resolve-Path -LiteralPath 'C:\dev\whisper').ProviderPath
-    $archiveRoot = Join-Path $repo 'local\wt'
-    $rows = @'
-chemin,fichiers,octets
-local/wt/cadrage-refacto-transcription-clippy/target/cargo-home-shared,22417,651903927
-local/wt/cadrage-refacto-transcription-clippy/target/parakeet-tests/cargo-shared,5405,3912295141
-local/wt/clippy-corrections-main-integration/target/cargo-home-shared,22433,652016587
-local/wt/clippy-corrections-suivantes/target/cargo-home-shared,22417,651825324
-local/wt/clippy-corrections-suivantes/target/parakeet-tests/cargo-shared,5403,3915293509
-local/wt/clippy-frais-20261113/target/cargo-home-shared,22417,651901329
-local/wt/clippy-priorites/target/cargo-home-shared,22417,651901329
-local/wt/clippy-priorites/target/parakeet-tests/cargo-shared,6786,5446545732
-local/wt/clippy-structure-parakeet-sessions/target/cargo-home-shared,22417,651825324
-local/wt/cpu-distribution-design-plan/target/cargo-home-shared,22417,651920410
-local/wt/cs/target/cargo-home-shared,22417,651825324
-local/wt/distcpu/target/cargo-home-shared,22417,651920410
-local/wt/distcpu-l2-reprise/target/cargo-home-shared,22433,651992348
-local/wt/distcpu-l2-reprise/target/parakeet-tests/cargo-shared,8347,6342165877
-local/wt/reduc-adapters-tests/target/cargo-home-shared,44834,1303650648
-local/wt/reduc-adapters-tests/target/parakeet-tests/cargo-shared,4537,4973407149
-local/wt/refacto-reprise-import/target/cargo-home-shared,22417,651901329
-local/wt/refacto-reprise-import/target/parakeet-tests/cargo-shared,5405,3913921654
-local/wt/ui-transcriber-impl/target/cargo-home-shared,22433,652045259
-local/wt/ui-transcriber-impl/target/parakeet-tests/cargo-shared,13336,13791017500
-local/wt/whisper-dual-cpu-r1/target/cargo-home-shared,22433,651897262
-local/wt/whisper-msix-cpu-spike/target/cargo-home-shared,22433,651897262
-'@ | ConvertFrom-Csv
-    if ($rows.Count -ne 22) { throw 'Liste de caches incomplète.' }
-    $targets = foreach ($row in $rows) {
-        if ($row.chemin -notmatch '^local/wt/[a-z0-9-]+/target/(cargo-home-shared|parakeet-tests/cargo-shared)$') {
-            throw "Chemin inattendu : $($row.chemin)"
-        }
-        $path = (Resolve-Path -LiteralPath (Join-Path $repo $row.chemin)).ProviderPath
-        if (!$path.StartsWith($archiveRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
-            throw "Hors des archives : $path"
-        }
-        $dir = Get-Item -LiteralPath $path -Force
-        while ($true) {
-            if ($dir -isnot [IO.DirectoryInfo] -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                throw "Dossier ou parent inattendu : $dir"
-            }
-            if ($dir.FullName -eq $repo) { break }
-            $dir = $dir.Parent
-            if (!$dir) { throw "Racine introuvable : $path" }
-        }
-        [long]$count = 0
-        [long]$bytes = 0
-        Get-ChildItem -LiteralPath $path -Recurse -Force | ForEach-Object {
-            if ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Lien : $($_.FullName)" }
-            if (!$_.PSIsContainer) { $count++; $bytes += $_.Length }
-        }
-        if ($count -ne [long]$row.fichiers -or $bytes -ne [long]$row.octets) {
-            throw "Contenu différent du relevé : $path ($count fichiers, $bytes octets)"
-        }
-        $path
-    }
-    $freeBefore = (Get-PSDrive C).Free
-    foreach ($path in $targets) {
-        Remove-Item -LiteralPath $path -Recurse -Force
-        if (Test-Path -LiteralPath $path) { throw "Suppression incomplète : $path" }
-        Write-Host "Retiré : $path"
-    }
-    $freeAfter = (Get-PSDrive C).Free
-    'C: libre {0:N2} Gio ; variation {1:N2} Gio' -f ($freeAfter / 1GB), (($freeAfter - $freeBefore) / 1GB)
-}
-```
+Le répertoire `local/wt/ui-transcriber-impl/evidence/ui-temp-archive-20261128/fichiers/` a été vérifié absent. Avant retrait, ses 231 920 fichiers concordaient en chemins et en tailles avec `inventaire.tsv`, sans entrée supplémentaire ni point de réanalyse. Le résumé et le manifeste sont toujours présents. Le SHA-256 du manifeste a été revérifié après retrait. Cette décision abandonne les anciens temporaires de test. Les audios sources du projet et la recette Windows sont conservés. [Décision d’archivage précédente](complement-nettoyage-temporaires-ui-2026-11-28.md)
 
 ## Suppressions effectuées le 28 novembre
 
@@ -171,52 +138,4 @@ La décision du propriétaire dans cette session remplace la mention historique 
 
 </details>
 
-## Archive des temporaires UI
-
-Le propriétaire a autorisé le retrait de `local/wt/ui-transcriber-impl/evidence/ui-temp-archive-20261128/fichiers/`, y compris les 30 090 WAV de test. Le contenu a été comparé à `inventaire.tsv` (231 920 chemins et 4 162 729 752 octets, sans écart de taille, chemin manquant, fichier supplémentaire ni point de réanalyse). L’empreinte du manifeste correspond au résumé d’origine. Les audios sources du dépôt, la recette Windows, le manifeste, le résumé et les diagnostics séparés restent hors de ce retrait. L’abandon de ces temporaires remplace la [décision d’archivage précédente](complement-nettoyage-temporaires-ui-2026-11-28.md).
-
-### Commande PowerShell 7 pour les temporaires UI
-
-La revue automatique de Codex a refusé la suppression récursive avant exécution. Le bloc ci-dessous recontrôle la racine et le contenu du manifeste avant de supprimer le seul dossier `fichiers`. Toute sa partie en lecture seule a été exécutée avec succès sur les 231 920 fichiers. Les liens physiques et les autres activités sur le volume influent sur l’espace effectivement récupéré.
-
-```powershell
-& {
-    $ErrorActionPreference = 'Stop'
-    $repo = (Resolve-Path -LiteralPath 'C:\dev\whisper').ProviderPath
-    $archive = Join-Path $repo 'local\wt\ui-transcriber-impl\evidence\ui-temp-archive-20261128'
-    $path = (Resolve-Path -LiteralPath (Join-Path $archive 'fichiers')).ProviderPath
-    if ($path -ne 'C:\dev\whisper\local\wt\ui-transcriber-impl\evidence\ui-temp-archive-20261128\fichiers') {
-        throw "Racine inattendue : $path"
-    }
-    $dir = Get-Item -LiteralPath $path -Force
-    while ($true) {
-        if ($dir -isnot [IO.DirectoryInfo] -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw $dir.FullName }
-        if ($dir.FullName -eq $repo) { break }
-        $dir = $dir.Parent
-        if (!$dir) { throw "Racine introuvable : $path" }
-    }
-    $manifest = Join-Path $archive 'inventaire.tsv'
-    if ((Get-FileHash -LiteralPath $manifest).Hash -ne 'E29924BB75DE8E31E14182C617B5881E2F98434D7377B0CD35C4DA2615B0EAF3') {
-        throw 'Le manifeste des temporaires a changé.'
-    }
-    $expected = [Collections.Generic.Dictionary[string,long]]::new([StringComparer]::OrdinalIgnoreCase)
-    Import-Csv -LiteralPath $manifest -Delimiter "`t" | ForEach-Object { $expected.Add($_.Chemin, [long]$_.Octets) }
-    if ($expected.Count -ne 231920) { throw 'Manifeste incomplet.' }
-    Get-ChildItem -LiteralPath $path -Recurse -Force | ForEach-Object {
-        if ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Lien : $($_.FullName)" }
-        if (!$_.PSIsContainer) {
-            $rel = [IO.Path]::GetRelativePath($path, $_.FullName)
-            if (!$expected.ContainsKey($rel) -or $expected[$rel] -ne $_.Length) { throw "Fichier inattendu : $rel" }
-            $null = $expected.Remove($rel)
-        }
-    }
-    if ($expected.Count) { throw "Fichiers manquants : $($expected.Count)" }
-    $freeBefore = (Get-PSDrive C).Free
-    Remove-Item -LiteralPath $path -Recurse -Force
-    if (Test-Path -LiteralPath $path) { throw "Suppression incomplète : $path" }
-    $freeAfter = (Get-PSDrive C).Free
-    'C: libre {0:N2} Gio ; variation {1:N2} Gio' -f ($freeAfter / 1GB), (($freeAfter - $freeBefore) / 1GB)
-}
-```
-
-Une purge globale de `local/` ou de `target/` atteindrait des ressources de la recette Windows, des témoins de distribution et les caches de travail actifs.
+**Contrôle après nettoyage.** L’EXE Windows et les vingt ressources de sa recette correspondent aux empreintes attendues. Le lanceur a été contrôlé en mode `--verifier`. Les DLL natives n’ont pas été reconstruites ; la dernière validation dans la fenêtre reste celle du 27 novembre. [Référence de développement Windows](reference-developpement-windows.md)
