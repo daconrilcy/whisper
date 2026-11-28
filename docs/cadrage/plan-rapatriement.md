@@ -35,3 +35,5 @@ Les copies sous local/ de whisper-evidence (1 585 fichiers), des archives de wb 
 Les deux arborescences deliverables contiennent respectivement 3 et 438 fichiers vérifiés. La jonction interne de la seconde a été recréée. Le ZIP de test et les deux fichiers du profil PowerShell laissés hors Git ont également été copiés et vérifiés. Deux anciennes jonctions de diagnostic sous diag-banc et valid-auto avaient déjà des cibles absentes et ont été omises dans les copies. Les originaux sont conservés.
 
 Le traitement des sorties ignorées sous target/ et des caches des worktrees reste distinct du sauvetage du code. Des chemins longs et des dossiers inaccessibles dans les temporaires Windows limitent la portée d’un simple git status. Aucun retrait de worktree ni basculement de la garde native à ce stade.
+
+Les dossiers evidence/ présents dans les worktrees ont été copiés sous local/wt/<lot>/evidence/ et leurs 232 505 fichiers ont été comparés aux sources par SHA-256.
