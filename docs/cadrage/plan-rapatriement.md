@@ -25,3 +25,13 @@ Décision : valider le périmètre avant exécution. Toute suppression relève d
 8. **Décider ultérieurement du retrait.** Présenter les chemins exacts, vérifications, éléments uniques et réserves. Après autorisation distincte, retirer les worktrees individuellement par Git, puis traiter les autres dossiers selon leur contenu. Conserver toute source dont la copie, la restauration ou la dépendance native reste incertaine. Contrôler finalement les worktrees enregistrés et les chemins réellement utilisés.
 
 **Retour arrière avant retrait.** En cas d’écart, interrompre la bascule, reprendre le lot dans son emplacement d’origine et revenir à la révision précédente des scripts. Si de nouvelles modifications ont été faites depuis la bascule, les sauvegarder avant ce retour. Les essais et copies préparatoires doivent laisser les originaux disponibles jusqu’à la décision de retrait.
+
+## État du rapatriement du 28 novembre
+
+La branche d’intégration part de main e4751cd1. La comparaison des arborescences confirme que seuls docs/ et spikes/ diffèrent de cette base. Aucun build natif exécuté. Les profils et la garde visent toujours les chemins historiques.
+
+Les copies sous local/ de whisper-evidence (1 585 fichiers), des archives de wb (12), de native-qualif (1 961), de c1001 (3 051) et de iso-target (879) ont été vérifiées fichier par fichier par SHA-256. Les 289 jonctions de c1001 ont été recréées avec des cibles internes vérifiées. Les dossiers preserved observés ne contenaient aucun fichier ordinaire. La garde exige néanmoins leurs deux racines.
+
+Les deux arborescences deliverables contiennent respectivement 3 et 438 fichiers vérifiés. La jonction interne de la seconde a été recréée. Le ZIP de test et les deux fichiers du profil PowerShell laissés hors Git ont également été copiés et vérifiés. Deux anciennes jonctions de diagnostic sous diag-banc et valid-auto avaient déjà des cibles absentes et ont été omises dans les copies. Les originaux sont conservés.
+
+Le traitement des sorties ignorées sous target/ et des caches des worktrees reste distinct du sauvetage du code. Des chemins longs et des dossiers inaccessibles dans les temporaires Windows limitent la portée d’un simple git status. Aucun retrait de worktree ni basculement de la garde native à ce stade.
