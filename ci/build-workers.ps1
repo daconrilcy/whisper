@@ -330,13 +330,14 @@ foreach ($selectedWorker in $workers) {
     $binary = Join-Path $targetRoot "$($selectedWorker.Name).exe"
     if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw "Expected worker output is missing: $binary" }
     Write-Output "PE CHECK $($selectedWorker.Name): $binary"
-    & $powerShell -NoProfile -File $checker -Kind $selectedWorker.Kind -Path $binary
+    $checkKind = if ($selectedWorker.Features -contains 'parakeet-cuda') { 'ParakeetGpu' } else { $selectedWorker.Kind }
+    & $powerShell -NoProfile -File $checker -Kind $checkKind -Path $binary
     $checkExit = $LASTEXITCODE
     if ($checkExit -ne 0) { throw "PE import gate failed for $($selectedWorker.Name), exit $checkExit." }
     if ($selectedWorker.OutputName -and $selectedWorker.OutputName -cne [IO.Path]::GetFileName($binary)) {
         $namedOutput = Join-Path $targetRoot $selectedWorker.OutputName
         Copy-Item -LiteralPath $binary -Destination $namedOutput
-        & $powerShell -NoProfile -File $checker -Kind $selectedWorker.Kind -Path $namedOutput
+        & $powerShell -NoProfile -File $checker -Kind $checkKind -Path $namedOutput
         $checkExit = $LASTEXITCODE
         if ($checkExit -ne 0) { throw "PE import gate failed for named output $namedOutput, exit $checkExit." }
     }

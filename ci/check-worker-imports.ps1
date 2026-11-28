@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Cpu','ParakeetCpu','Gpu','Desktop')]
+    [ValidateSet('Cpu','ParakeetCpu','ParakeetGpu','Gpu','Desktop')]
     [string]$Kind,
     [string]$Path,
     [switch]$SelfTest,
@@ -147,8 +147,8 @@ function Invoke-Check([string]$ArtifactKind, [string]$ArtifactPath, [string[]]$K
         catch { $parseFailure = $_.Exception.Message; $imports = @() }
     } else { $imports = $KnownImports }
     $result = if ($parseFailure) { [pscustomobject]@{ Passed = $false; Reason = "PE parse failed: $parseFailure"; Cuda = @() } } else { Test-Imports $ArtifactKind $imports }
-    if (-not $parseFailure -and $ArtifactKind -eq 'Gpu' -and $machine -ne 0x8664) {
-        $result = [pscustomobject]@{ Passed = $false; Reason = "GPU worker PE machine is not AMD64: 0x$('{0:x4}' -f $machine)"; Cuda = @($result.Cuda) }
+    if (-not $parseFailure -and $ArtifactKind -in @('Gpu','ParakeetGpu') -and $machine -ne 0x8664) {
+        $result = [pscustomobject]@{ Passed = $false; Reason = "$ArtifactKind worker PE machine is not AMD64: 0x$('{0:x4}' -f $machine)"; Cuda = @($result.Cuda) }
     }
     $sha = if ($null -eq $KnownImports -and $null -eq $KnownBytes) { (Get-FileHash -LiteralPath $ArtifactPath -Algorithm SHA256).Hash.ToLowerInvariant() } else { 'synthetic' }
     $verdict = if ($result.Passed) { 'PASS' } else { 'FAIL' }
@@ -168,7 +168,7 @@ if ($SelfTest) {
     $fixtures = Join-Path $PSScriptRoot 'fixtures/pe'
     $positiveCount = 0
     $negativeCount = 0
-    foreach ($kind in @('Cpu','ParakeetCpu','Desktop')) {
+    foreach ($kind in @('Cpu','ParakeetCpu','ParakeetGpu','Desktop')) {
         $clean = Invoke-Check $kind (Join-Path $fixtures 'no-cuda.bin')
         Assert-True ($clean.Verdict -eq 'PASS' -and $clean.CudaImports.Count -eq 0) "$kind accepts no-CUDA fixture."
         $positiveCount++
@@ -196,6 +196,9 @@ if ($SelfTest) {
     }
     $nonPe = Invoke-Check 'Cpu' (Join-Path $fixtures 'non-pe.bin')
     Assert-True ($nonPe.Verdict -eq 'FAIL' -and $nonPe.Reason -match 'PE parse failed:') 'non-PE rejected.'
+    $negativeCount++
+    $parakeetGpuArm64 = Invoke-Check 'ParakeetGpu' (Join-Path $fixtures 'gpu-arm64.bin')
+    Assert-True ($parakeetGpuArm64.Verdict -eq 'FAIL' -and $parakeetGpuArm64.Machine -eq '0xaa64' -and $parakeetGpuArm64.Reason -match 'not AMD64') 'Parakeet GPU rejects a non-AMD64 PE.'
     $negativeCount++
     if ($WitnessPath) {
         $negativePath = (Resolve-Path -LiteralPath $WitnessPath -ErrorAction Stop).Path

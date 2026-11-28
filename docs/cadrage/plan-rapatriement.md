@@ -37,3 +37,15 @@ Les deux arborescences deliverables contiennent respectivement 3 et 438 fichiers
 Le traitement des sorties ignorées sous target/ et des caches des worktrees reste distinct du sauvetage du code. Des chemins longs et des dossiers inaccessibles dans les temporaires Windows limitent la portée d’un simple git status. Aucun retrait de worktree ni basculement de la garde native à ce stade.
 
 Les dossiers evidence/ présents dans les worktrees ont été copiés sous local/wt/<lot>/evidence/ et leurs 232 505 fichiers ont été comparés aux sources par SHA-256.
+
+## Comparaison sélective avec main e4751cd1
+
+| Sauvegarde | Comparaison et intégration |
+|---|---|
+| c771598b — sessions Parakeet | Les trois tests sur le résultat final non confirmé, l’échec tardif et le démarrage direct figurent toujours dans les tests du runtime du cœur. Le découpage en fonctions auxiliaires reste une amélioration de lisibilité possible. Aucun scénario produit manquant identifié dans ce lot. |
+| c206fdcb — distribution CPU initiale | Les modules de capacité CPU et les tests de compatibilité figurent dans main. Reprendre l’ancien script de distribution retirerait entre autres la sélection vérifiée de la commande rustc du binaire desktop et son test négatif. |
+| 90a35c15 — corrections Clippy | Le lot regroupe 41 fichiers, des extractions et un mode de mesure de la garde. Il recouvre le premier lot sur les tests Parakeet. Le nettoyage d’archive a depuis été découpé dans cleanup/execution/targets.rs. Les extractions restantes pourront être sélectionnées à partir des diagnostics sur le code actuel. Aucune modification globale de la garde. |
+| 95f181e2 — distribution CPU L2 | Le vérificateur des imports et sa fixture ARM64 sont identiques à main. Le diagnostic du worker GPU est couvert dans worker-common. La synthèse c760801a déclare le témoin d’identité inachevé et signale que la restriction historique bloque la validation N1 large. Aucun report de cette restriction ni du superviseur expérimental. |
+| 66d66dbc — reprise CPU et distribution duale | Reprise du contrôle AMD64 du worker Parakeet GPU dans le vérificateur des imports et raccordement aux deux contrôles du binaire dans build-workers.ps1. Le choix public du groupe de workers reste compatible. L’ancien assemblage, le remplacement d’installation et les options de build natif forment des évolutions distinctes ; main contient déjà le rebaselining CPU cb1c008f et la prise en charge MSIX CPU a3593dab. Leur coexistence éventuelle demande une décision de distribution propre. |
+
+Validation : auto-test du vérificateur PE sur les fixtures versionnées, 5 cas positifs et 20 négatifs réussis. Contrôle PE indépendant sur la copie archivée du worker Parakeet GPU correspondant à native/runtime-pins/reference.json (7ffb0b4a022ec26909a8939b37787de6df6c9bdb2903edf14d3ffb32579eefc1) : AMD64, aucun import CUDA direct ou différé détecté, PASS. Analyse syntaxique PowerShell du script de build et diff Git vérifiés. Aucune compilation ni exécution du worker.
