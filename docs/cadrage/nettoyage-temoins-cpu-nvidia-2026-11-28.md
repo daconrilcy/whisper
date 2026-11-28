@@ -128,3 +128,5 @@ Fermer les compilations et Whisper. Copier **uniquement le bloc de code** dans P
     '{0} fichiers retirés pendant cet appel. Dépôt après nettoyage : {1:N2} Gio ({2} octets). C: libre : {3:N2} Gio (variation {4:N2} Gio).' -f $n, ($total / 1GB), $total, ($libreApres / 1GB), (($libreApres - $libre) / 1GB)
 }
 ```
+
+[Résultat du retrait et taille vérifiée du dépôt](cloture-nettoyage-temoins-2026-11-28.md)
