@@ -9,43 +9,42 @@ foreach ($name in @('guard-level1.ps1','guard-native.ps1')) {
     $ast = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
     if ($errors.Count) { throw "Guard parse failure: $name" }
     $definition = @($ast.EndBlock.Statements | Where-Object {
-        $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq 'Assert-DedicatedWorktree'
+        $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq 'Assert-CampaignRepository'
     })
     if ($definition.Count -ne 1) { throw "Missing or duplicate worktree gate: $name" }
     . ([scriptblock]::Create($definition[0].Extent.Text))
-    foreach ($cwd in @($repo, 'C:/wt/other', 'C:/dev/whisper-other', 'C:/dev/whisper/subdirectory')) {
-        Assert-DedicatedWorktree $cwd $repo
+    foreach ($cwd in @($repo, 'c:/DEV/WHISPER/', 'C:/dev/whisper/../whisper/')) {
+        Assert-CampaignRepository $cwd $repo
         $passed++
     }
     foreach ($case in @(
-        @{cwd='C:/dev/whisper'; root=$repo},
-        @{cwd='c:\DEV\WHISPER\'; root=$repo},
-        @{cwd='C:/dev/whisper/../whisper/'; root=$repo},
-        @{cwd=$repo; root='C:/dev/whisper'},
-        @{cwd=$repo; root='c:\DEV\WHISPER\'}
+        @{cwd='C:/wt/other'; root=$repo},
+        @{cwd='C:/dev/whisper-other'; root=$repo},
+        @{cwd='C:/dev/whisper/subdirectory'; root=$repo},
+        @{cwd=$repo; root='C:/wt/other'}
     )) {
         $rejected = $false
-        try { Assert-DedicatedWorktree $case.cwd $case.root }
+        try { Assert-CampaignRepository $case.cwd $case.root }
         catch {
-            if ($_.Exception.Message -notlike 'Campaign refused in the main repository root*') { throw }
+            if ($_.Exception.Message -notlike 'Campaign requires repository and working directory*') { throw }
             $rejected = $true
         }
-        if (-not $rejected) { throw "Main-root negative control accepted: $name" }
+        if (-not $rejected) { throw "Incorrect campaign root accepted: $name" }
         $passed++
     }
     # Exercise the real entry point from the forbidden cwd. The early throw must
     # precede self-test setup, cache creation, Cargo and native child processes.
-    Push-Location 'C:/dev/whisper'
+    Push-Location $PSScriptRoot
     try {
         $rejected = $false
         try {
             if ($name -ceq 'guard-level1.ps1') { & $path -SelfTest }
             else { & $path -Mode SelfTest }
         } catch {
-            if ($_.Exception.Message -notlike 'Campaign refused in the main repository root*') { throw }
+            if ($_.Exception.Message -notlike 'Campaign requires repository and working directory*') { throw }
             $rejected = $true
         }
-        if (-not $rejected) { throw "Real main-root entry point accepted: $name" }
+        if (-not $rejected) { throw "Real entry point accepted a subdirectory: $name" }
         $passed++
     } finally { Pop-Location }
 }
@@ -74,16 +73,16 @@ foreach ($declaration in @('C:/dev/whisper/target/parakeet-tests/cargo-shared','
     $passed++
 }
 $rejected = $false
-try { Resolve-NativeSharedCargoTarget 'C:/dev/whisper' $registry.sharedCargoTarget | Out-Null }
+try { Resolve-NativeSharedCargoTarget 'C:/wt/other' $registry.sharedCargoTarget | Out-Null }
 catch {
-    if ($_.Exception.Message -notlike 'Campaign refused in the main repository root*') { throw }
+    if ($_.Exception.Message -notlike 'Campaign requires repository and working directory*') { throw }
     $rejected = $true
 }
-if (-not $rejected) { throw 'N2 main-checkout target accepted.' }
+if (-not $rejected) { throw 'N2 external checkout target accepted.' }
 $passed++
 foreach ($case in @(
     @{path=(Join-Path $target 'not-created.dll'); expected='ALLOWED'},
-    @{path='C:/dev/whisper/target/parakeet-tests/cargo-shared/not-created.dll'; expected='VIOLATION'}
+    @{path='C:/wt/other/target/parakeet-tests/cargo-shared/not-created.dll'; expected='VIOLATION'}
 )) {
     $event = [pscustomobject]@{type='Created';path=$case.path;old_path=''}
     if ((Get-EventDisposition $event @($target) @() 'C:/unrelated-test-temp') -cne $case.expected) {

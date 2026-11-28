@@ -9,10 +9,10 @@ function Invoke-NativeQualificationRoutingTests {
         . ([scriptblock]::Create($definition[0].Extent.Text))
     }
     $normal=Get-QualificationRouting ''
-    if($normal.root -cne 'C:\wb\native-qualif'){throw 'Original qualification root differs.'}
+    if($normal.root -cne 'C:\dev\whisper\local\wb\native-qualif'){throw 'Original qualification root differs.'}
     foreach($id in @('r1','r2','r3','r4','r5')){
         $reprise=Get-QualificationRouting $id
-        if($reprise.root -cne ('C:\wb\native-qualif\reprise-'+$id.Substring(1)) -or $reprise.original -cne $normal.root){throw 'Qualification reprise root differs from its exact authorized route.'}
+        if($reprise.root -cne ('C:\dev\whisper\local\wb\native-qualif\reprise-'+$id.Substring(1)) -or $reprise.original -cne $normal.root){throw 'Qualification reprise root differs from its exact authorized route.'}
         $variants=if($id -cin @('r3','r4','r5')){@('gpu')}else{@('cpu','gpu')}
         foreach($variant in $variants){
             foreach($number in @(1,2)){

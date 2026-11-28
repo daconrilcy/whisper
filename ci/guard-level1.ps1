@@ -32,18 +32,18 @@ $script:authorizedDualParakeetCpuWorkerSha256 = $null
 $script:authorizedDualCpuRuntimeSha256 = $null
 $script:authorizedDualBootstrapAssetSha256 = @{}
 
-function Assert-DedicatedWorktree([string]$WorkingDirectory, [string]$RepositoryRoot) {
+function Assert-CampaignRepository([string]$WorkingDirectory, [string]$RepositoryRoot) {
     $mainRoot = [IO.Path]::GetFullPath('C:/dev/whisper').TrimEnd('\', '/')
     foreach ($path in @($WorkingDirectory, $RepositoryRoot)) {
         $full = [IO.Path]::GetFullPath($path).TrimEnd('\', '/')
-        if ($full.Equals($mainRoot, [StringComparison]::OrdinalIgnoreCase)) {
-            throw 'Campaign refused in the main repository root C:/dev/whisper; use a dedicated worktree.'
+        if (-not $full.Equals($mainRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Campaign requires repository and working directory C:/dev/whisper.'
         }
     }
 }
 
-# Reject both a main-root cwd and a main-checkout script before campaign side effects.
-Assert-DedicatedWorktree (Get-Location).ProviderPath (Join-Path $PSScriptRoot '..')
+# Check both paths before any campaign side effects.
+Assert-CampaignRepository (Get-Location).ProviderPath (Join-Path $PSScriptRoot '..')
 
 function Convert-CargoArgsJson([string]$Json) {
     $parsed = ConvertFrom-Json -InputObject $Json
