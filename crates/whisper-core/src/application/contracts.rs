@@ -1,8 +1,29 @@
 use crate::domain::{Generation, JobConfig, JobId, JobState};
 use crate::ports::{
-    ArchiveHistoryItem, DuplicateImportChoice, DuplicateImportPrompt, ImportQueueEntry,
-    ImportRequest, LiveRequest, ReplacementCleanupInfo, SourceSnapshotRecoveryCandidate,
+    CascadeRemovalView, DuplicateHistoryAudio, DuplicateImportChoice, DuplicateImportPrompt,
+    ImportQueueEntry, ImportRequest, LiveRecoveryInfo, LiveRequest, ReplacementCleanupInfo,
+    ReprocessHistoryTreatment, SourceSnapshotRecoveryCandidate,
 };
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ArchiveHistoryItem {
+    pub job_id: JobId,
+    pub generation: Generation,
+    pub complete: bool,
+    pub source_sha256: String,
+    #[serde(default)]
+    pub source_path: Option<String>,
+    #[serde(default)]
+    pub text_path: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub first_sentence_preview: Option<String>,
+    #[serde(default)]
+    pub output_directory: Option<String>,
+    pub diagnostic: Option<String>,
+    pub live_recovery: Option<LiveRecoveryInfo>,
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CommandIdentity {
     pub job_id: JobId,
@@ -17,6 +38,24 @@ pub enum AppCommand {
     },
     EnqueueImport {
         request: ImportRequest,
+    },
+    ReprocessHistoryTreatment {
+        operation: Box<ReprocessHistoryTreatment>,
+    },
+    DuplicateHistoryAudio {
+        operation: Box<DuplicateHistoryAudio>,
+    },
+    PrepareCascadeRemoval {
+        request: Box<crate::ports::CascadeRemovalRequest>,
+    },
+    ConfirmCascadeRemoval {
+        operation: crate::ports::OperationIdentity,
+    },
+    CancelCascadeRemoval {
+        operation: crate::ports::OperationIdentity,
+    },
+    RetryCascadeRemoval {
+        operation: crate::ports::OperationIdentity,
     },
     ResolveDuplicateImport {
         prompt: Box<DuplicateImportPrompt>,
@@ -103,6 +142,16 @@ pub enum AppCommand {
     ScanHistory {
         destination: String,
     },
+    ScanQueue {
+        destination: String,
+    },
+    SetHistoryDisplayName {
+        destination: String,
+        job_id: JobId,
+        generation: Generation,
+        source_sha256: String,
+        display_name: String,
+    },
     ResolveLivePublication {
         request: LiveRequest,
     },
@@ -147,6 +196,24 @@ impl AppCommand {
                     generation: request.generation,
                 })
             }
+            Self::ReprocessHistoryTreatment { operation } => Some(CommandIdentity {
+                job_id: operation.request.job_id,
+                generation: operation.request.generation,
+            }),
+            Self::DuplicateHistoryAudio { operation } => Some(CommandIdentity {
+                job_id: operation.request.job_id,
+                generation: operation.request.generation,
+            }),
+            Self::PrepareCascadeRemoval { request } => Some(CommandIdentity {
+                job_id: request.target.job_id,
+                generation: request.target.generation,
+            }),
+            Self::ConfirmCascadeRemoval { operation }
+            | Self::CancelCascadeRemoval { operation }
+            | Self::RetryCascadeRemoval { operation } => Some(CommandIdentity {
+                job_id: operation.job_id,
+                generation: operation.generation,
+            }),
             Self::ProcessQueued { request } | Self::ResumeInterrupted { request } => {
                 Some(CommandIdentity {
                     job_id: request.job_id,
@@ -164,7 +231,7 @@ impl AppCommand {
                 job_id: request.job_id,
                 generation: request.generation,
             }),
-            Self::ScanHistory { .. } => None,
+            Self::ScanHistory { .. } | Self::ScanQueue { .. } => None,
             Self::RequestClose => None,
             Self::ReadUnifiedDocumentPage {
                 job_id, generation, ..
@@ -184,6 +251,7 @@ impl AppCommand {
             | Self::InspectSourceSnapshotRecovery
             | Self::ConfirmSourceSnapshotRecovery
             | Self::CancelSourceSnapshotRecovery
+            | Self::SetHistoryDisplayName { .. }
             | Self::ResolveImportPublication { .. }
             | Self::ResumeReplacementCleanup { .. } => None,
         }
@@ -206,10 +274,17 @@ pub struct AppView {
     pub history: Vec<ArchiveHistoryItem>,
     pub replacement_cleanups: Vec<ReplacementCleanupInfo>,
     pub duplicate_import_prompt: Option<DuplicateImportPrompt>,
+    pub duplicate_import_intent: Option<crate::ports::ImportQueueIntent>,
+    pub cascade_removal: Option<CascadeRemovalView>,
+    pub cascade_removal_prepare_target: Option<crate::ports::TreatmentIdentity>,
+    pub cascade_removal_prepare_error: Option<String>,
+    pub pending_queue_intents: Vec<(JobId, Generation, crate::ports::ImportQueueIntent)>,
+    pub recent_queue_failures: Vec<QueueFailureNotice>,
     pub source_snapshot_recovery: Option<Vec<SourceSnapshotRecoveryCandidate>>,
     pub source_snapshot_recovery_available: bool,
     pub queue: Vec<ImportQueueEntry>,
     pub history_scan_pending: bool,
+    pub history_refresh_work_pending: bool,
     pub queue_scan_pending: bool,
     pub captured_samples: u64,
     pub admitted_samples: u64,
@@ -248,6 +323,13 @@ pub struct AppView {
     pub microphone_gain_requested_db: i8,
     pub microphone_gain_requested_revision: u64,
     pub microphone_gain_applied_first_frame: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueueFailureNotice {
+    pub job_id: JobId,
+    pub generation: Generation,
+    pub message: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

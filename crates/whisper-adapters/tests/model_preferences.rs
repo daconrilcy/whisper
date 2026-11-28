@@ -5,7 +5,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use whisper_adapters::path_settings::{WindowsModelPreferencePort, WindowsPathPort};
 use whisper_core::{
     model_catalog::ModelId,
-    path_settings::{LegacyModelPath, ModelPreferencePort, PathPort, StartupComputePreference},
+    path_settings::{
+        LegacyModelPath, ModelPreferencePort, ModelPreferenceSnapshot, PathPort, PreferenceOrigin,
+        StartupComputePreference,
+    },
 };
 
 const KNOWN_TURBO: &str =
@@ -45,6 +48,31 @@ fn backup_path(settings: &std::path::Path) -> PathBuf {
     settings.with_file_name(name)
 }
 
+fn assert_v1_defaults(snapshot: &ModelPreferenceSnapshot) {
+    assert!(matches!(
+        &snapshot.legacy_model_path,
+        LegacyModelPath::KnownTurbo(_)
+    ));
+    assert_eq!(snapshot.model_origin, PreferenceOrigin::Default);
+    assert_eq!(snapshot.startup_compute, StartupComputePreference::Auto);
+    assert_eq!(snapshot.compute_origin, PreferenceOrigin::Default);
+}
+
+fn wait_for_model_preference_ack(port: &mut WindowsPathPort, revision: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if let Some(ack) = port.poll_save_acknowledgement() {
+            assert_eq!(ack.revision, revision);
+            assert!(ack.result.is_ok());
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "settings worker acknowledgement timed out"
+        );
+        std::thread::yield_now();
+    }
+}
 #[test]
 fn v1_backup_is_created_before_v2_and_is_byte_identical_and_never_replaced() {
     let dir = test_dir("preferences-backup");
@@ -53,15 +81,15 @@ fn v1_backup_is_created_before_v2_and_is_byte_identical_and_never_replaced() {
     std::fs::write(&settings, &original).unwrap();
     let mut port = WindowsModelPreferencePort::new_at(settings.clone(), KNOWN_TURBO);
 
-    assert!(matches!(
-        port.load().unwrap().unwrap().legacy_model_path,
-        LegacyModelPath::KnownTurbo(_)
-    ));
+    let loaded = port.load().unwrap().unwrap();
+    assert_v1_defaults(&loaded);
     assert!(
         port.save(
             1,
             Some(ModelId::WhisperLargeV3Turbo),
-            StartupComputePreference::Auto
+            PreferenceOrigin::Explicit,
+            StartupComputePreference::Auto,
+            PreferenceOrigin::Explicit,
         )
         .result
         .is_ok()
@@ -73,7 +101,9 @@ fn v1_backup_is_created_before_v2_and_is_byte_identical_and_never_replaced() {
         port.save(
             2,
             Some(ModelId::ParakeetTdt06BV3),
-            StartupComputePreference::FollowProbe
+            PreferenceOrigin::Explicit,
+            StartupComputePreference::FollowProbe,
+            PreferenceOrigin::Legacy,
         )
         .result
         .is_ok()
@@ -87,6 +117,7 @@ fn v1_backup_is_created_before_v2_and_is_byte_identical_and_never_replaced() {
     assert_eq!(current["microphone_id"], "mic-4");
     assert_eq!(current["gpu_device_id"], "gpu-2");
     assert_eq!(current["preferred_model"], "ParakeetTdt06BV3");
+    assert_eq!(current["model_preference_origin"], "Explicit");
     assert_eq!(current["preference_revision"], 2);
     assert_ne!(first_v2, std::fs::read(&settings).unwrap());
 
@@ -95,24 +126,14 @@ fn v1_backup_is_created_before_v2_and_is_byte_identical_and_never_replaced() {
     assert_eq!(legacy_paths.version, 2);
     legacy_paths.destination = r"C:\NewOutput".into();
     legacy_port.save(3, legacy_paths).unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    loop {
-        if let Some(ack) = legacy_port.poll_save_acknowledgement() {
-            assert_eq!(ack.revision, 3);
-            assert!(ack.result.is_ok());
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "settings worker acknowledgement timed out"
-        );
-        std::thread::yield_now();
-    }
+    wait_for_model_preference_ack(&mut legacy_port, 3);
     drop(legacy_port);
     let merged: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
     assert_eq!(merged["preferred_model"], "ParakeetTdt06BV3");
     assert_eq!(merged["startup_compute"], "FollowProbe");
+    assert_eq!(merged["model_preference_origin"], "Explicit");
+    assert_eq!(merged["compute_preference_origin"], "Legacy");
     assert_eq!(merged["destination"], r"C:\NewOutput");
 }
 
@@ -137,7 +158,9 @@ fn path_write_before_preference_migration_preserves_paths_and_v1_backup() {
     let acknowledgement = preferences.save(
         1,
         Some(ModelId::ParakeetTdt06BV3),
+        PreferenceOrigin::Explicit,
         StartupComputePreference::Auto,
+        PreferenceOrigin::Explicit,
     );
     assert!(acknowledgement.result.is_ok());
     assert_eq!(
@@ -151,6 +174,8 @@ fn path_write_before_preference_migration_preserves_paths_and_v1_backup() {
     assert_eq!(current["microphone_id"], "mic-new");
     assert_eq!(current["microphone_gains_db"]["wasapi:id-A"], 6);
     assert_eq!(current["preferred_model"], "ParakeetTdt06BV3");
+    assert_eq!(current["model_preference_origin"], "Explicit");
+    assert_eq!(current["compute_preference_origin"], "Explicit");
     assert_eq!(current["startup_compute"], "Auto");
 }
 
@@ -177,7 +202,9 @@ fn concurrent_path_and_preference_writes_merge_after_v1_migration() {
         preferences.save(
             4,
             Some(ModelId::ParakeetTdt06BV3),
+            PreferenceOrigin::Explicit,
             StartupComputePreference::Auto,
+            PreferenceOrigin::Explicit,
         )
     });
     barrier.wait();
@@ -194,6 +221,7 @@ fn concurrent_path_and_preference_writes_merge_after_v1_migration() {
     assert_eq!(current["audio_directory"], r"C:\ConcurrentAudio");
     assert_eq!(current["destination"], r"C:\ConcurrentOutput");
     assert_eq!(current["preferred_model"], "ParakeetTdt06BV3");
+    assert_eq!(current["model_preference_origin"], "Explicit");
     assert_eq!(current["startup_compute"], "Auto");
     assert_eq!(current["microphone_gains_db"]["wasapi:id-B"], -9);
 }
@@ -226,7 +254,9 @@ fn conflicting_or_unwritable_backup_blocks_migration_and_preserves_v1() {
     let acknowledgement = port.save(
         1,
         Some(ModelId::ParakeetTdt06BV3),
+        PreferenceOrigin::Explicit,
         StartupComputePreference::Auto,
+        PreferenceOrigin::Explicit,
     );
     assert!(
         acknowledgement
@@ -249,7 +279,9 @@ fn matching_backup_is_reused_once_and_backup_io_failure_leaves_v1_untouched() {
         port.save(
             1,
             Some(ModelId::WhisperLargeV3Turbo),
+            PreferenceOrigin::Explicit,
             StartupComputePreference::Auto,
+            PreferenceOrigin::Explicit,
         )
         .result
         .is_ok()
@@ -268,7 +300,9 @@ fn matching_backup_is_reused_once_and_backup_io_failure_leaves_v1_untouched() {
             .save(
                 1,
                 Some(ModelId::ParakeetTdt06BV3),
+                PreferenceOrigin::Explicit,
                 StartupComputePreference::Auto,
+                PreferenceOrigin::Explicit,
             )
             .result
             .is_err()
@@ -290,4 +324,40 @@ fn unknown_v1_path_is_retained_for_diagnostics_and_does_not_map_to_turbo() {
         loaded.legacy_model_path,
         LegacyModelPath::Unknown(unknown.into())
     );
+}
+
+#[test]
+fn v2_unprovenanced_turbo_migrates_to_default_and_follow_probe_is_preserved() {
+    let dir = test_dir("preferences-turbo-default-migration");
+    let settings = dir.join("settings.json");
+    std::fs::write(
+        &settings,
+        br#"{"version":2,"preferred_model":"WhisperLargeV3Turbo","startup_compute":"FollowProbe"}"#,
+    )
+    .unwrap();
+    let port = WindowsModelPreferencePort::new_at(settings, KNOWN_TURBO);
+    let loaded = port.load().unwrap().unwrap();
+    assert_eq!(loaded.preferred_model, Some(ModelId::WhisperLargeV3Turbo));
+    assert_eq!(loaded.model_origin, PreferenceOrigin::Default);
+    assert_eq!(
+        loaded.startup_compute,
+        StartupComputePreference::FollowProbe
+    );
+    assert_eq!(loaded.compute_origin, PreferenceOrigin::Legacy);
+}
+
+#[test]
+fn v2_explicit_model_and_cpu_preferences_are_kept() {
+    let dir = test_dir("preferences-explicit-v2");
+    let settings = dir.join("settings.json");
+    std::fs::write(
+        &settings,
+        br#"{"version":2,"preferred_model":"WhisperLargeV3Turbo","model_preference_origin":"Explicit","startup_compute":"Cpu","compute_preference_origin":"Explicit"}"#,
+    )
+    .unwrap();
+    let port = WindowsModelPreferencePort::new_at(settings, KNOWN_TURBO);
+    let loaded = port.load().unwrap().unwrap();
+    assert_eq!(loaded.model_origin, PreferenceOrigin::Explicit);
+    assert_eq!(loaded.startup_compute, StartupComputePreference::Cpu);
+    assert_eq!(loaded.compute_origin, PreferenceOrigin::Explicit);
 }

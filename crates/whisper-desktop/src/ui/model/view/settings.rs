@@ -1,6 +1,56 @@
 use super::*;
 
 impl<A: Application> DesktopApp<A> {
+    pub(in crate::ui::model) fn audio_source_ui(&mut self, ui: &mut egui::Ui) {
+        let response = ui
+            .horizontal(|ui| {
+                ui.label("Fichier audio");
+                let width = ui.available_width();
+                ui.scope(|ui| {
+                    ui.spacing_mut().interact_size.y = 48.0;
+                    let input_fill = egui::Color32::from_rgb(7, 18, 37);
+                    ui.add_sized(
+                        [width, 48.0],
+                        egui::TextEdit::singleline(&mut self.paths.audio)
+                            .background_color(input_fill)
+                            .text_color(egui::Color32::WHITE),
+                    )
+                })
+                .inner
+            })
+            .inner;
+        #[cfg(test)]
+        {
+            self.test_ui.audio_source_field_rect = Some(response.rect);
+        }
+        let browse = ui
+            .horizontal(|ui| {
+                ui.add_space((ui.available_width() - 124.0).max(0.0));
+                ui.add_sized(
+                    [124.0, 48.0],
+                    egui::Button::new(
+                        egui::RichText::new("Parcourir…").color(egui::Color32::WHITE),
+                    )
+                    .fill(egui::Color32::from_rgb(24, 154, 100)),
+                )
+            })
+            .inner;
+        browse.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                browse.enabled(),
+                "Parcourir le fichier audio",
+            )
+        });
+        if browse.clicked() {
+            self.paths.browse(PathField::Audio);
+        } else if response.lost_focus()
+            || (response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+        {
+            self.paths.commit_manual(PathField::Audio);
+        }
+    }
+
     pub(in crate::ui::model) fn settings_ui(&mut self, ui: &mut egui::Ui, can_enqueue: bool) {
         ui.heading("Whisper — transcription locale");
         ui.label("Import WAV/MP3 ou micro en direct, avec le modèle local.");
@@ -11,20 +61,38 @@ impl<A: Application> DesktopApp<A> {
             self.selection_notices_ui(ui);
             self.gpu_preference_ui(ui);
         });
+        self.advanced_spectrum_details_ui(ui);
+        if self.startup_message.is_some() || self.gpu_inventory.is_some() {
+            let notice_panel = egui::Color32::from_rgb(10, 17, 34);
+            egui::Frame::new()
+                .fill(notice_panel)
+                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(72, 91, 120)))
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.visuals_mut().override_text_color = Some(egui::Color32::WHITE);
+                    gpu_startup_notices_ui(
+                        ui,
+                        self.startup_message.as_deref(),
+                        self.gpu_inventory.as_ref(),
+                    );
+                });
+        }
     }
 
     fn path_settings_ui(&mut self, ui: &mut egui::Ui) {
         let path_field_width = (ui.available_width() - 320.0).clamp(100.0, 640.0);
         let mut model_chosen = false;
         egui::Grid::new("path_fields").show(ui, |ui| {
-            ui.label("Fichier audio (WAV ou MP3)");
-            let response = path_text_edit(ui, &mut self.paths.audio, path_field_width);
-            if ui.button("Parcourir…").clicked() {
-                self.paths.browse(PathField::Audio);
-            } else if response.lost_focus()
+            ui.label("Dossier audio initial");
+            let response = path_text_edit(
+                ui,
+                &mut self.paths.audio_initial_directory,
+                path_field_width,
+            );
+            if response.lost_focus()
                 || (response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
             {
-                self.paths.commit_manual(PathField::Audio);
+                self.paths.commit_audio_initial_directory();
             }
             ui.end_row();
 
@@ -38,12 +106,31 @@ impl<A: Application> DesktopApp<A> {
 
             ui.label("Dossier des transcriptions");
             let response = path_text_edit(ui, &mut self.paths.destination, path_field_width);
-            if ui.button("Parcourir…").clicked() {
+            let browse = ui.button("Parcourir…");
+            if browse.clicked() {
                 self.paths.browse(PathField::Destination);
             } else if response.lost_focus()
                 || (response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
             {
                 self.paths.commit_manual(PathField::Destination);
+            }
+            ui.end_row();
+
+            let output = ui.add_enabled(
+                self.folder_opener.is_some(),
+                egui::Button::new("Ouvrir le dossier de sortie"),
+            );
+            output.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    output.enabled(),
+                    "Ouvrir le dossier de sortie",
+                )
+            });
+            if output.clicked()
+                && let Some(opener) = self.folder_opener.as_ref()
+            {
+                self.path_notice = opener.open_folder(&self.paths.destination).err();
             }
             ui.end_row();
         });
@@ -90,10 +177,16 @@ impl<A: Application> DesktopApp<A> {
                 compute_changed,
             );
             if compute_selection_interacted && let Some(sender) = &self.preference_commands {
-                let preference = if self.compute_choice == ComputeChoice::Auto {
-                    whisper_core::path_settings::StartupComputePreference::Auto
-                } else {
-                    whisper_core::path_settings::StartupComputePreference::FollowProbe
+                let preference = match self.compute_choice {
+                    ComputeChoice::Auto => {
+                        whisper_core::path_settings::StartupComputePreference::Auto
+                    }
+                    ComputeChoice::Cpu => {
+                        whisper_core::path_settings::StartupComputePreference::Cpu
+                    }
+                    ComputeChoice::Gpu => {
+                        whisper_core::path_settings::StartupComputePreference::Gpu
+                    }
                 };
                 record_preference_delivery(
                     &mut self.preference_notice,

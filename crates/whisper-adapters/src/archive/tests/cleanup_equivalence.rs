@@ -587,6 +587,7 @@ fn cleanup_old_target_fixture(
         identity: identity_snapshot(inspect(&owned_file, false).unwrap()).unwrap(),
         sha256: Some(hex(&sha256_file(&owned_file).unwrap())),
         owned: true,
+        removal_intent: false,
         removed: false,
         error: None,
     }];
@@ -598,6 +599,7 @@ fn cleanup_old_target_fixture(
             identity: identity_snapshot(inspect(&obstacle, false).unwrap()).unwrap(),
             sha256: Some(hex(&sha256_file(&obstacle).unwrap())),
             owned: false,
+            removal_intent: false,
             removed: false,
             error: Some("fixture obstacle".into()),
         });
@@ -607,6 +609,7 @@ fn cleanup_old_target_fixture(
         identity: identity_snapshot(inspect(&old_directory, true).unwrap()).unwrap(),
         sha256: None,
         owned: true,
+        removal_intent: false,
         removed: false,
         error: None,
     });
@@ -631,6 +634,7 @@ fn cleanup_old_target_fixture(
             identity: identity_snapshot(inspect(old_container, true).unwrap()).unwrap(),
             sha256: None,
             owned: true,
+            removal_intent: false,
             removed: false,
             error: None,
         }),

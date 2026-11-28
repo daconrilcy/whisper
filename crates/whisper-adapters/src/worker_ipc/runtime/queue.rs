@@ -4,6 +4,7 @@ impl ImportRuntime {
     pub(in crate::worker_ipc) fn enqueue(
         &mut self,
         mut request: ImportRequest,
+        intent: Option<whisper_core::ports::ImportQueueIntent>,
         events: &mut VecDeque<ImportEvent>,
     ) -> Result<(), (JobId, Generation, String)> {
         let submitted = (request.job_id, request.generation);
@@ -117,7 +118,17 @@ impl ImportRuntime {
                         }
                         binding_key = (request.job_id, request.generation);
                         let admitted = (request.job_id, request.generation);
-                        if let Err(error) = queue.enqueue(request.clone()) {
+                        if let Some(root) = self.snapshot_registry_root.clone() {
+                            if let Err(error) = self.record_source_admission(&root, &request) {
+                                let _ = crate::archive::ArchiveStore::clear_duplicate_reservation(
+                                    destination,
+                                    request.job_id,
+                                    request.generation,
+                                );
+                                return Err(error);
+                            }
+                        }
+                        if let Err(error) = queue.enqueue_with_intent(request.clone(), intent) {
                             let _ = crate::archive::ArchiveStore::clear_duplicate_reservation(
                                 destination,
                                 request.job_id,
@@ -152,6 +163,8 @@ impl ImportRuntime {
                     events.push_back(ImportEvent::QueueAdmission {
                         submitted_job_id: submitted.0,
                         submitted_generation: submitted.1,
+                        admitted_job_id: admitted.0,
+                        admitted_generation: admitted.1,
                         queue: entries,
                     });
                 }
@@ -171,10 +184,37 @@ impl ImportRuntime {
         destination: String,
         events: &mut VecDeque<ImportEvent>,
     ) -> Result<(), (JobId, Generation, String)> {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|request| request.job_id == job_id && request.generation == generation)
+        {
+            return Err((
+                job_id,
+                generation,
+                "InvalidInput: an active source binding cannot be released from the queue".into(),
+            ));
+        }
         match crate::archive::assert_campaign_archive(Path::new(&destination))
             .and_then(|()| crate::queue_store::QueueStore::open(&destination))
             .and_then(|mut queue| {
-                queue.remove(job_id, generation)?;
+                let existing = queue.entries().into_iter().find(|entry| {
+                    entry.request.job_id == job_id && entry.request.generation == generation
+                });
+                match existing {
+                    Some(entry)
+                        if entry.request.destination == destination
+                            && entry.status == crate::queue_store::QueueStatus::Cancelled => {}
+                    Some(entry) if entry.request.destination == destination => {
+                        queue.cancel(job_id, generation)?;
+                    }
+                    Some(_) => {
+                        return Err(
+                            "InvalidInput: queue destination does not match the request".into()
+                        );
+                    }
+                    None => return Err("NotFound: queued import was not found".into()),
+                }
                 Ok(queue.entries())
             }) {
             Ok(queue) => {
@@ -189,12 +229,127 @@ impl ImportRuntime {
             Err(error) => Err((job_id, generation, error)),
         }
     }
+
+    pub(in crate::worker_ipc) fn set_queue_intent(
+        &mut self,
+        job_id: JobId,
+        generation: Generation,
+        destination: String,
+        intent: Option<whisper_core::ports::ImportQueueIntent>,
+        events: &mut VecDeque<ImportEvent>,
+    ) -> Result<(), (JobId, Generation, String)> {
+        match crate::archive::assert_campaign_archive(Path::new(&destination))
+            .and_then(|()| crate::queue_store::QueueStore::open(&destination))
+            .and_then(|mut queue| {
+                queue.set_intent(job_id, generation, intent)?;
+                Ok(queue.entries())
+            }) {
+            Ok(entries) => {
+                events.push_back(ImportEvent::Queue(entries));
+                Ok(())
+            }
+            Err(error) => Err((job_id, generation, error)),
+        }
+    }
+
+    pub(in crate::worker_ipc) fn set_queue_intent_with_request(
+        &mut self,
+        request: ImportRequest,
+        events: &mut VecDeque<ImportEvent>,
+    ) -> Result<(), (JobId, Generation, String)> {
+        let identity = (request.job_id, request.generation);
+        let destination = Path::new(&request.destination);
+        match crate::archive::assert_campaign_archive(destination)
+            .and_then(|()| crate::queue_store::QueueStore::open(destination))
+            .and_then(|mut queue| {
+                queue.set_intent_with_request(
+                    &request,
+                    whisper_core::ports::ImportQueueIntent::Transcribe,
+                )?;
+                Ok(queue.entries())
+            }) {
+            Ok(entries) => {
+                events.push_back(ImportEvent::Queue(entries));
+                Ok(())
+            }
+            Err(error) => Err((identity.0, identity.1, error)),
+        }
+    }
+
+    pub(in crate::worker_ipc) fn suspend_queue_intent(
+        &mut self,
+        job_id: JobId,
+        generation: Generation,
+        destination: String,
+        events: &mut VecDeque<ImportEvent>,
+    ) -> Result<(), (JobId, Generation, String)> {
+        match crate::archive::assert_campaign_archive(Path::new(&destination))
+            .and_then(|()| crate::queue_store::QueueStore::open(&destination))
+            .and_then(|mut queue| {
+                if let Some(entry) = queue.entries().into_iter().find(|entry| {
+                    entry.request.job_id == job_id && entry.request.generation == generation
+                }) && entry.intent.is_some()
+                    && entry.status == crate::queue_store::QueueStatus::Waiting
+                {
+                    queue.set_status(
+                        job_id,
+                        generation,
+                        crate::queue_store::QueueStatus::Interrupted,
+                    )?;
+                }
+                Ok(queue.entries())
+            }) {
+            Ok(entries) => {
+                events.push_back(ImportEvent::Queue(entries));
+                Ok(())
+            }
+            Err(error) => Err((job_id, generation, error)),
+        }
+    }
+
+    pub(in crate::worker_ipc) fn set_queue_status(
+        &mut self,
+        job_id: JobId,
+        generation: Generation,
+        destination: String,
+        status: crate::queue_store::QueueStatus,
+        events: &mut VecDeque<ImportEvent>,
+    ) -> Result<(), (JobId, Generation, String)> {
+        match crate::archive::assert_campaign_archive(Path::new(&destination))
+            .and_then(|()| crate::queue_store::QueueStore::open(&destination))
+            .and_then(|mut queue| {
+                queue.set_status(job_id, generation, status)?;
+                Ok(queue.entries())
+            }) {
+            Ok(entries) => {
+                events.push_back(ImportEvent::Queue(entries));
+                Ok(())
+            }
+            Err(error) => Err((job_id, generation, error)),
+        }
+    }
+
     pub(in crate::worker_ipc) fn process_queued(
         &mut self,
         request: ImportRequest,
         events: &mut VecDeque<ImportEvent>,
     ) -> Result<(), (JobId, Generation, String)> {
         let id = (request.job_id, request.generation);
+        let admission_guard = match self.snapshot_registry_root.as_deref() {
+            Some(root) => match crate::source_provenance::lock_admissions(root) {
+                Ok(guard) => Some(guard),
+                Err(error) => return Err((id.0, id.1, error)),
+            },
+            None if self.require_snapshot_registry => {
+                return Err((
+                    id.0,
+                    id.1,
+                    "SourceSnapshotRegistryUnavailable: application settings root is not configured"
+                        .into(),
+                ));
+            }
+            None => None,
+        };
         let model_catalog = self
             .model_catalog
             .as_ref()
@@ -212,7 +367,13 @@ impl ImportRuntime {
                         .and_then(|mut queue| {
                             let entries = queue.entries();
                             let first = entries
-                                .first()
+                                .iter()
+                                .filter(|entry| {
+                                    entry.status == crate::queue_store::QueueStatus::Waiting
+                                        && entry.intent.is_some()
+                                        && entry.intent_order.is_some()
+                                })
+                                .min_by_key(|entry| entry.intent_order)
                                 .map(|entry| (entry.request.job_id, entry.request.generation));
                             let entry = entries
                                 .into_iter()
@@ -228,7 +389,23 @@ impl ImportRuntime {
                                 );
                             }
                             let mut inspected_catalog = None;
-                            let same_model = if request_is_parakeet(&entry.request)
+                            let same_model = if entry.request.is_model_unbound() {
+                                if request_is_parakeet(&request) {
+                                    true
+                                } else if let Some(catalog) = model_catalog.as_ref() {
+                                    let (_, snapshot) = catalog.catalog.inspect_requested_model(
+                                        &request.model_path,
+                                        &catalog.known_historical_turbo_path,
+                                    )?;
+                                    inspected_catalog = Some((
+                                        snapshot,
+                                        catalog.known_historical_turbo_path.clone(),
+                                    ));
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else if request_is_parakeet(&entry.request)
                                 && request_is_parakeet(&request)
                             {
                                 entry.request.model_sha256 == request.model_sha256
@@ -263,11 +440,10 @@ impl ImportRuntime {
                                 .into(),
                         );
                             }
-                            if !matches!(
-                                entry.status,
-                                crate::queue_store::QueueStatus::Queued
-                                    | crate::queue_store::QueueStatus::AwaitingChoice
-                            ) {
+                            if entry.status != crate::queue_store::QueueStatus::Waiting
+                                || entry.intent
+                                    != Some(whisper_core::ports::ImportQueueIntent::Transcribe)
+                            {
                                 return Err(
                             "InvalidInput: interrupted jobs require an explicit verified resume"
                                 .into(),
@@ -321,9 +497,13 @@ impl ImportRuntime {
                                 } else {
                                     None
                                 };
-                            let durable_request = queue
-                                .set_pending_compute(&entry.request, request.config.compute)?
-                                .request;
+                            let durable_request = if entry.request.is_model_unbound() {
+                                queue.bind_pending_import(&entry.request, &request)?.request
+                            } else {
+                                queue
+                                    .set_pending_compute(&entry.request, request.config.compute)?
+                                    .request
+                            };
                             if let Some(executable) = prevalidated_gpu_executable {
                                 Ok((durable_request, executable, native_route))
                             } else if request_is_parakeet(&durable_request) {
@@ -340,7 +520,11 @@ impl ImportRuntime {
         };
         match result {
             Ok((mut durable_request, verified_executable, native_route)) => {
-                let binding_result = self.ensure_source_binding(&mut durable_request);
+                let binding_result = if let Some(guard) = admission_guard.as_ref() {
+                    self.ensure_source_binding_with_admission_guard(&mut durable_request, guard)
+                } else {
+                    self.ensure_source_binding(&mut durable_request)
+                };
                 if let Err(error) = binding_result {
                     Err((id.0, id.1, error))
                 } else {
@@ -420,7 +604,10 @@ impl ImportRuntime {
         destination: String,
         events: &mut VecDeque<ImportEvent>,
     ) -> Result<(), (JobId, Generation, String)> {
-        match crate::recovery::scan(Path::new(&destination)) {
+        match crate::recovery::scan_with_registry(
+            Path::new(&destination),
+            self.snapshot_registry_root.as_deref(),
+        ) {
             Ok(snapshot) => {
                 events.push_back(ImportEvent::Queue(snapshot.queue));
                 Ok(())

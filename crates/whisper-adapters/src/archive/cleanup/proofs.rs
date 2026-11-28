@@ -14,6 +14,10 @@ use super::{
     cleanup_targets_match_intent,
     execution::{runtime_identity, safe_cleanup_path},
 };
+#[cfg(windows)]
+mod live;
+#[cfg(windows)]
+mod segmented;
 
 #[cfg(windows)]
 pub(in crate::archive) fn capture_cleanup_target(
@@ -27,6 +31,24 @@ pub(in crate::archive) fn capture_cleanup_target(
         generation: candidate.generation,
     };
     let directory = generation_path(root, candidate.job_id, candidate.generation);
+    match fs::symlink_metadata(&directory) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return live::capture_live_cleanup_target(root, candidate);
+        }
+        Err(error) => {
+            return Err(format!(
+                "CleanupUnverified: inspecter le traitement {}: {error}",
+                directory.display()
+            ));
+        }
+        Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
+            return Err(format!(
+                "CleanupUnverified: type de traitement inattendu: {}",
+                directory.display()
+            ));
+        }
+        Ok(_) => {}
+    }
     let canonical = directory
         .canonicalize()
         .map_err(|error| format!("CleanupUnverified: traitement absent: {error}"))?;
@@ -67,6 +89,8 @@ pub(in crate::archive) fn capture_cleanup_target(
     ];
     let mut objects = Vec::new();
     let generation_identity = identity_snapshot(inspect(&directory, true)?)?;
+    let segmented_source =
+        segmented::capture_segmented_source_objects(root, &directory, candidate, &manifest)?;
     for entry in fs::read_dir(&directory)
         .map_err(|error| format!("CleanupUnverified: lister le traitement: {error}"))?
     {
@@ -82,7 +106,14 @@ pub(in crate::archive) fn capture_cleanup_target(
                 entry.path().display()
             ));
         }
-        let known = file_type.is_file() && KNOWN_GENERATION_FILES.contains(&name.as_str());
+        let known = file_type.is_file()
+            && (KNOWN_GENERATION_FILES.contains(&name.as_str())
+                || (name == "captured-source-parts.json" && segmented_source.is_some()));
+        let segmented_directory = name == "parakeet-unified";
+        let segmented_directory_owned = segmented_directory
+            && segmented_source
+                .as_ref()
+                .is_some_and(|proof| proof.directory_owned);
         let identity = identity_snapshot(inspect(&entry.path(), file_type.is_dir())?)?;
         objects.push(CleanupObject {
             relative_path: relative_to_root(root, &entry.path())?,
@@ -91,10 +122,15 @@ pub(in crate::archive) fn capture_cleanup_target(
                 .is_file()
                 .then(|| sha256_file(&entry.path()).map(|sha| hex(&sha)))
                 .transpose()?,
-            owned: known,
+            owned: known || segmented_directory_owned,
+            removal_intent: false,
             removed: false,
-            error: (!known).then(|| "élément conservé : propriété non vérifiée".into()),
+            error: (!(known || segmented_directory_owned))
+                .then(|| "élément conservé : propriété non vérifiée".into()),
         });
+        if segmented_directory && let Some(proof) = &segmented_source {
+            objects.extend(proof.objects.iter().cloned());
+        }
     }
     objects.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
     objects.push(CleanupObject {
@@ -102,6 +138,7 @@ pub(in crate::archive) fn capture_cleanup_target(
         identity: generation_identity,
         sha256: None,
         owned: true,
+        removal_intent: false,
         removed: false,
         error: None,
     });
@@ -117,6 +154,14 @@ pub(in crate::archive) fn capture_cleanup_target(
             return Err(format!("CleanupUnverified: lire la preuve export: {error}"));
         }
     };
+    super::sidecars::verify_owned_export_sidecars(
+        root,
+        &directory,
+        candidate,
+        &manifest,
+        ownership.as_ref(),
+        &mut objects,
+    )?;
     if let Some(export_basename) = candidate.export_basename.as_deref() {
         let suffix = format!("{:032x}-{}", candidate.job_id.0, candidate.generation.get());
         for extension in ["txt", "srt"] {
@@ -178,6 +223,7 @@ pub(in crate::archive) fn capture_cleanup_target(
                     identity,
                     sha256: Some(sha),
                     owned,
+                    removal_intent: false,
                     removed: false,
                     error: (!owned).then(|| "export conservé : propriété non vérifiée".into()),
                 });
@@ -193,98 +239,12 @@ pub(in crate::archive) fn capture_cleanup_target(
     })
 }
 
+mod containers;
+pub(in crate::archive) use containers::attach_empty_container_proofs;
 #[cfg(windows)]
-pub(in crate::archive) fn attach_empty_container_proofs(
-    root: &Path,
-    catalog: &[PublishedImport],
-    selected: &[TreatmentIdentity],
-    targets: &mut [CleanupTarget],
-) -> Result<(), String> {
-    use crate::windows_file_identity::inspect;
-
-    let mut jobs = selected.iter().map(|item| item.job_id).collect::<Vec<_>>();
-    jobs.sort_unstable_by_key(|job_id| job_id.0);
-    jobs.dedup();
-    for job_id in jobs {
-        let selected_generations = selected
-            .iter()
-            .filter(|item| item.job_id == job_id)
-            .map(|item| item.generation.get())
-            .collect::<std::collections::HashSet<_>>();
-        let container_path = root
-            .join("transcriptions")
-            .join(format!("{:032x}", job_id.0));
-        let entries = fs::read_dir(&container_path)
-            .map_err(|error| format!("CleanupUnverified: lister le conteneur: {error}"))?;
-        let mut found_generations = std::collections::HashSet::new();
-        let mut eligible = true;
-        for entry in entries {
-            let entry =
-                entry.map_err(|error| format!("CleanupUnverified: entrée conteneur: {error}"))?;
-            let file_type = entry
-                .file_type()
-                .map_err(|error| format!("CleanupUnverified: type conteneur: {error}"))?;
-            let Some(generation) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse::<u64>().ok())
-                .filter(|generation| *generation > 0)
-            else {
-                eligible = false;
-                break;
-            };
-            if !file_type.is_dir()
-                || file_type.is_symlink()
-                || !selected_generations.contains(&generation)
-                || !catalog.iter().any(|candidate| {
-                    candidate.job_id == job_id
-                        && candidate.generation.get() == generation
-                        && candidate.verified_present
-                })
-            {
-                eligible = false;
-                break;
-            }
-            found_generations.insert(generation);
-        }
-        if !eligible || found_generations != selected_generations {
-            continue;
-        }
-        let identity = identity_snapshot(inspect(&container_path, true)?)?;
-        let relative_path = relative_to_root(root, &container_path)?;
-        let Some(target_index) = targets
-            .iter()
-            .rposition(|target| target.treatment.job_id == job_id)
-        else {
-            continue;
-        };
-        let target = &mut targets[target_index];
-        if !target.ancestors.iter().any(|ancestor| {
-            ancestor.relative_path == relative_path && ancestor.identity == identity
-        }) {
-            return Err("CleanupUnverified: identité du conteneur absente des ancêtres".into());
-        }
-        target.container = Some(CleanupObject {
-            relative_path,
-            identity,
-            sha256: None,
-            owned: true,
-            removed: false,
-            error: None,
-        });
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-pub(in crate::archive) fn attach_empty_container_proofs(
-    _root: &Path,
-    _catalog: &[PublishedImport],
-    _selected: &[TreatmentIdentity],
-    _targets: &mut [CleanupTarget],
-) -> Result<(), String> {
-    Ok(())
-}
+mod incomplete;
+#[cfg(windows)]
+pub(super) use incomplete::capture_incomplete_cascade_target;
 
 #[cfg(windows)]
 fn capture_cleanup_ancestor(
@@ -344,6 +304,7 @@ pub(in crate::archive) fn capture_cleanup_file(
         identity: identity_snapshot(inspect(path, false)?)?,
         sha256: Some(hex(&sha256_file(path)?)),
         owned: true,
+        removal_intent: false,
         removed: false,
         error: None,
     })
@@ -533,6 +494,7 @@ pub(in crate::archive) fn recover_published_cleanup_successor(
         identity: identity_snapshot(current.identity.clone())?,
         sha256: Some(current.sha256()?),
         owned: true,
+        removal_intent: false,
         removed: false,
         error: None,
     });

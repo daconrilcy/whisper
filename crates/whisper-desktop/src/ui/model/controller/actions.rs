@@ -31,12 +31,43 @@ pub(in crate::ui::model) fn queued_request_for_compute(
     request
 }
 
+pub(in crate::ui::model) fn queued_request_for_processing<A: Application>(
+    app: &mut DesktopApp<A>,
+    durable: &ImportRequest,
+) -> Option<ImportRequest> {
+    if !durable.is_model_unbound() {
+        return Some(queued_request_for_compute(durable, app.compute_choice));
+    }
+    let Some((model_path, model_sha256)) = app.selected_model_artifact() else {
+        app.view.message =
+            Some("Choisissez un moteur disponible avant de transcrire cette copie.".into());
+        return None;
+    };
+    let mut request = durable.clone();
+    request.model_path = model_path;
+    request.model_sha256 = model_sha256;
+    request.strategy = if app.unified_candidate_enabled
+        && app.selection.model == Some(whisper_core::model_catalog::ModelId::ParakeetTdt06BV3)
+    {
+        whisper_core::parakeet_session::TranscriptionStrategy::BoundedWindowsV1
+    } else {
+        whisper_core::parakeet_session::TranscriptionStrategy::LegacyV1
+    };
+    request.config.language = selected_language(&app.selection);
+    request.config.compute = compute_for_model(app.selection.model, app.compute_choice);
+    Some(request)
+}
+
 pub(in crate::ui::model) fn command_compute_choice(command: &AppCommand) -> Option<ComputeChoice> {
     match command {
         AppCommand::StartImport { request }
         | AppCommand::EnqueueImport { request }
         | AppCommand::ProcessQueued { request }
         | AppCommand::ResumeInterrupted { request } => Some(request.config.compute),
+        AppCommand::ReprocessHistoryTreatment { operation } => {
+            Some(operation.request.config.compute)
+        }
+        AppCommand::DuplicateHistoryAudio { operation } => Some(operation.request.config.compute),
         AppCommand::StartLiveConfigured { request }
         | AppCommand::StartUnifiedLiveConfigured { request }
         | AppCommand::StartDirectLiveConfigured { request } => Some(request.config.compute),
@@ -57,8 +88,139 @@ pub(in crate::ui::model) fn gpu_selection_identity(
     }
 }
 
+pub(in crate::ui::model) fn gpu_launch_proof(
+    inventory: &whisper_core::gpu_inventory_app::GpuInventoryApp,
+    compute: ComputeChoice,
+    preferred_identity: Option<&str>,
+) -> Option<(whisper_core::gpu_inventory::GpuRuntimeIdentity, String)> {
+    let SelectionResolution::Candidate(SessionCandidate::Gpu(candidate)) =
+        inventory.resolve_selection(compute, preferred_identity)
+    else {
+        return None;
+    };
+    let mut proofs = inventory.runtime_identities().iter().filter(|proof| {
+        proof
+            .pnp_instance_id
+            .eq_ignore_ascii_case(&candidate.identity)
+    });
+    let proof = proofs.next()?.clone();
+    let ordinal_is_unique = inventory
+        .runtime_identities()
+        .iter()
+        .filter(|identity| identity.cuda_ordinal == proof.cuda_ordinal)
+        .count()
+        == 1;
+    (ordinal_is_unique && proofs.next().is_none()).then(|| (proof, candidate.name))
+}
+
 impl<A: Application> DesktopApp<A> {
+    pub(in crate::ui::model) fn dispatch(&mut self, command: AppCommand) -> bool {
+        let requested_compute = command_compute_choice(&command).unwrap_or(self.compute_choice);
+        let gpu_selection_command = matches!(
+            &command,
+            AppCommand::StartImport { .. }
+                | AppCommand::EnqueueImport { .. }
+                | AppCommand::ReprocessHistoryTreatment { .. }
+                | AppCommand::ProcessQueued { .. }
+                | AppCommand::ResumeInterrupted { .. }
+                | AppCommand::StartLive { .. }
+                | AppCommand::StartLiveConfigured { .. }
+                | AppCommand::StartUnifiedLiveConfigured { .. }
+                | AppCommand::StartDirectLiveConfigured { .. }
+        );
+        if gpu_selection_command
+            && let Some((job_id, generation)) = gpu_selection_identity(&command)
+        {
+            let launch_proof = if requested_compute == ComputeChoice::Cpu {
+                None
+            } else {
+                self.gpu_inventory.as_ref().and_then(|inventory| {
+                    gpu_launch_proof(inventory, requested_compute, self.paths.gpu_preference())
+                })
+            };
+            let candidate = launch_proof.as_ref().map(|(identity, _)| identity.clone());
+            if let Err(error) = self
+                .application
+                .set_gpu_candidate(job_id, generation, candidate)
+            {
+                self.view.message = Some(format!("Sélection GPU non transmise : {error:?}"));
+                return false;
+            }
+            if matches!(
+                &command,
+                AppCommand::StartLive { .. }
+                    | AppCommand::StartLiveConfigured { .. }
+                    | AppCommand::StartUnifiedLiveConfigured { .. }
+                    | AppCommand::StartDirectLiveConfigured { .. }
+            ) {
+                if let Some(proof) = launch_proof {
+                    self.gpu_launch_proofs.insert((job_id, generation), proof);
+                } else {
+                    self.gpu_launch_proofs.remove(&(job_id, generation));
+                }
+            }
+        }
+        match self.application.dispatch(command) {
+            Ok(view) => {
+                self.view = view;
+                let active = self
+                    .view
+                    .active_job
+                    .zip(self.view.active_generation)
+                    .map(|((job_id, _), generation)| (job_id, generation));
+                self.gpu_launch_proofs.retain(|identity, _| {
+                    Some(*identity) == active
+                        || self.view.parakeet_captures.iter().any(|capture| {
+                            (capture.identity.job_id, capture.identity.generation) == *identity
+                        })
+                });
+                true
+            }
+            Err(ApplicationError::Failed(message)) => {
+                self.view.message = Some(message);
+                false
+            }
+            Err(error) => {
+                self.view.message = Some(format!("Commande impossible : {error:?}"));
+                false
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub(in crate::ui::model) fn receive_audio_drop(&mut self) {
+        if let Some(path) = self.audio_drop_target.take_dropped_path() {
+            self.select_audio_from_drop(path);
+        }
+    }
+
+    pub(in crate::ui::model) fn select_audio_from_drop(&mut self, path: std::path::PathBuf) {
+        let Ok(path) = std::fs::canonicalize(path) else {
+            return;
+        };
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            return;
+        };
+        let supported_extension = path.extension().is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("wav") || extension.eq_ignore_ascii_case("mp3")
+        });
+        let Some(path) = path.to_str() else {
+            return;
+        };
+        if metadata.is_file() && supported_extension {
+            self.paths.audio = path.to_owned();
+        }
+    }
+
     pub(in crate::ui::model) fn start_import(&mut self) {
+        self.dispatch_import(true);
+    }
+
+    pub(in crate::ui::model) fn import_audio_only(&mut self) {
+        self.dispatch_import(false);
+    }
+
+    fn dispatch_import(&mut self, transcribe: bool) {
         self.compute_choice_touched = true;
         let Some((model_path, model_sha256)) = self.selected_model_artifact() else {
             self.view.message = Some("Le modèle sélectionné n'est pas disponible.".into());
@@ -70,33 +232,140 @@ impl<A: Application> DesktopApp<A> {
             language: selected_language(&self.selection),
             compute: compute_for_model(self.selection.model, self.compute_choice),
         };
-        if self.dispatch(AppCommand::EnqueueImport {
-            request: ImportRequest {
-                strategy: if self.unified_candidate_enabled
-                    && self.selection.model
-                        == Some(whisper_core::model_catalog::ModelId::ParakeetTdt06BV3)
-                {
-                    whisper_core::parakeet_session::TranscriptionStrategy::BoundedWindowsV1
-                } else {
-                    whisper_core::parakeet_session::TranscriptionStrategy::LegacyV1
-                },
-                job_id,
-                generation,
-                source_path: self.paths.audio.trim().to_owned(),
-                source_sha256: None,
-                source_samples: None,
-                model_path,
-                model_sha256,
-                destination: self.paths.destination.trim().to_owned(),
-                config,
+        let request = ImportRequest {
+            strategy: if self.unified_candidate_enabled
+                && self.selection.model
+                    == Some(whisper_core::model_catalog::ModelId::ParakeetTdt06BV3)
+            {
+                whisper_core::parakeet_session::TranscriptionStrategy::BoundedWindowsV1
+            } else {
+                whisper_core::parakeet_session::TranscriptionStrategy::LegacyV1
             },
-        }) {
+            job_id,
+            generation,
+            source_path: self.paths.audio.trim().to_owned(),
+            source_sha256: None,
+            source_samples: None,
+            model_path,
+            model_sha256,
+            destination: self.paths.destination.trim().to_owned(),
+            config,
+        };
+        let command = if transcribe {
+            AppCommand::StartImport { request }
+        } else {
+            AppCommand::EnqueueImport { request }
+        };
+        if self.dispatch(command) {
             self.reactivity_log.record_once(
                 process_log_session(),
                 "first_command_accepted",
                 unix_time_ms(),
                 Some(self.process_started_at_unix_ms),
             );
+        }
+    }
+
+    pub(in crate::ui::model) fn reprocess_history_treatment(
+        &mut self,
+        item: &whisper_core::application::ArchiveHistoryItem,
+        destination: &str,
+    ) {
+        let Some(source_path) = item.source_path.as_deref() else {
+            self.path_notice =
+                Some("Retraitement indisponible : le chemin audio d’origine manque.".into());
+            return;
+        };
+        let Some(request) = self.history_import_request(source_path, destination) else {
+            return;
+        };
+        self.dispatch(AppCommand::ReprocessHistoryTreatment {
+            operation: Box::new(whisper_core::ports::ReprocessHistoryTreatment {
+                target: whisper_core::ports::TreatmentIdentity {
+                    destination: destination.to_owned(),
+                    job_id: item.job_id,
+                    generation: item.generation,
+                },
+                expected_source_sha256: item.source_sha256.clone(),
+                request,
+            }),
+        });
+    }
+
+    pub(in crate::ui::model) fn duplicate_history_audio(
+        &mut self,
+        item: &whisper_core::application::ArchiveHistoryItem,
+        destination: &str,
+    ) {
+        let Some(source_path) = item.source_path.as_deref() else {
+            self.path_notice =
+                Some("Duplication impossible : le chemin audio d’origine manque.".into());
+            return;
+        };
+        let request = self.unbound_history_import_request(source_path, destination);
+        self.dispatch(AppCommand::DuplicateHistoryAudio {
+            operation: Box::new(whisper_core::ports::DuplicateHistoryAudio {
+                source_job_id: item.job_id,
+                source_generation: item.generation,
+                source_path: source_path.to_owned(),
+                expected_source_sha256: item.source_sha256.clone(),
+                request,
+            }),
+        });
+    }
+
+    fn history_import_request(
+        &mut self,
+        source_path: &str,
+        destination: &str,
+    ) -> Option<ImportRequest> {
+        let Some((model_path, model_sha256)) = self.selected_model_artifact() else {
+            self.view.message = Some("Le modèle sélectionné n'est pas disponible.".into());
+            return None;
+        };
+        let strategy = if self.unified_candidate_enabled
+            && self.selection.model == Some(whisper_core::model_catalog::ModelId::ParakeetTdt06BV3)
+        {
+            whisper_core::parakeet_session::TranscriptionStrategy::BoundedWindowsV1
+        } else {
+            whisper_core::parakeet_session::TranscriptionStrategy::LegacyV1
+        };
+        Some(ImportRequest {
+            strategy,
+            job_id: next_import_job_id(),
+            generation: Generation::first(),
+            source_path: source_path.to_owned(),
+            source_sha256: None,
+            source_samples: None,
+            model_path,
+            model_sha256,
+            destination: destination.to_owned(),
+            config: JobConfig {
+                language: selected_language(&self.selection),
+                compute: compute_for_model(self.selection.model, self.compute_choice),
+            },
+        })
+    }
+
+    fn unbound_history_import_request(
+        &self,
+        source_path: &str,
+        destination: &str,
+    ) -> ImportRequest {
+        ImportRequest {
+            strategy: whisper_core::parakeet_session::TranscriptionStrategy::LegacyV1,
+            job_id: next_import_job_id(),
+            generation: Generation::first(),
+            source_path: source_path.to_owned(),
+            source_sha256: None,
+            source_samples: None,
+            model_path: String::new(),
+            model_sha256: [0; 32],
+            destination: destination.to_owned(),
+            config: JobConfig {
+                language: whisper_core::domain::LanguageChoice::Automatic,
+                compute: whisper_core::ComputeChoice::Auto,
+            },
         }
     }
 

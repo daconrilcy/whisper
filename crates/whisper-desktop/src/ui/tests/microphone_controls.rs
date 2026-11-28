@@ -12,6 +12,64 @@ fn import_enqueue_waits_during_live_capture() {
 }
 
 #[test]
+fn interrupted_queue_entry_exposes_and_dispatches_cancel_action() {
+    let application = MicrophoneCycleApplication::default();
+    let job_id = JobId(507);
+    let generation = Generation::first();
+    application.view.borrow_mut().queue = vec![whisper_core::ports::ImportQueueEntry {
+        sequence: 1,
+        request: whisper_core::ImportRequest {
+            strategy: whisper_core::parakeet_session::TranscriptionStrategy::LegacyV1,
+            job_id,
+            generation,
+            source_path: "source.wav".into(),
+            source_sha256: Some([7; 32]),
+            source_samples: Some(16_000),
+            model_path: "model.bin".into(),
+            model_sha256: [3; 32],
+            destination: "archive".into(),
+            config: whisper_core::JobConfig {
+                language: whisper_core::LanguageChoice::Automatic,
+                compute: whisper_core::ComputeChoice::Cpu,
+            },
+        },
+        status: whisper_core::ports::ImportQueueStatus::Interrupted,
+        intent: None,
+        intent_order: None,
+    }];
+    let paths = whisper_core::path_settings::PathSettingsApp::new(
+        whisper_core::path_settings::PathDefaults {
+            audio_directory: "audio".into(),
+            model_path: "model".into(),
+            destination: "archive".into(),
+        },
+        Box::new(whisper_core::path_settings::NullPathPort),
+    );
+    let mut app = DesktopApp::with_paths(
+        application.clone(),
+        whisper_core::ComputeChoice::Cpu,
+        None,
+        paths,
+    );
+    let context = egui::Context::default();
+
+    run_ui_frame(&context, &mut app, Vec::new());
+    let cancel = app
+        .test_ui
+        .interrupted_queue_cancel_rect
+        .expect("interrupted queue row exposes cancel");
+    click_ui_button(&context, &mut app, cancel.center());
+
+    assert!(matches!(
+        application.commands.borrow().last(),
+        Some(whisper_core::AppCommand::RemoveQueued {
+            job_id: actual,
+            generation: actual_generation,
+        }) if *actual == job_id && *actual_generation == generation
+    ));
+}
+
+#[test]
 fn window_stays_open_through_capture_and_drain() {
     assert!(window_must_remain_open(whisper_core::JobState::Capturing));
     assert!(window_must_remain_open(whisper_core::JobState::Draining));
@@ -58,6 +116,7 @@ fn microphone_test_button_stops_after_neutral_gain_ack_and_reopens() {
 
     let baseline_shapes = run_ui_frame(&context, &mut app, Vec::new()).shape_count;
     let blocked_start = app
+        .test_ui
         .microphone_test_button_rect
         .expect("real microphone test button rendered");
     click_ui_button(&context, &mut app, blocked_start.center());
@@ -84,6 +143,7 @@ fn microphone_test_button_stops_after_neutral_gain_ack_and_reopens() {
     );
     assert!(microphone_test_start_enabled(true, &app.view));
     let start = app
+        .test_ui
         .microphone_test_button_rect
         .expect("Test button enabled after completed capture");
     click_ui_button(&context, &mut app, start.center());
@@ -140,7 +200,7 @@ fn microphone_test_button_stops_after_neutral_gain_ack_and_reopens() {
         app.view.microphone_gain_db, 0,
         "meter changes without gain change"
     );
-    assert!(app.microphone_saturation_badge_rect.is_some());
+    assert!(app.test_ui.microphone_saturation_badge_rect.is_some());
     assert!(microphone_saturation_is_current(
         app.view.microphone_meter.as_ref(),
         app.active_identity,
@@ -165,6 +225,7 @@ fn microphone_test_button_stops_after_neutral_gain_ack_and_reopens() {
     ));
 
     let stop = app
+        .test_ui
         .microphone_test_button_rect
         .expect("real Stop button rendered after gain acknowledgement");
     click_ui_button(&context, &mut app, stop.center());
@@ -192,6 +253,7 @@ fn microphone_test_button_stops_after_neutral_gain_ack_and_reopens() {
     assert_eq!(app.view.message.as_deref(), Some("Test microphone arrêté"));
 
     let reopen = app
+        .test_ui
         .microphone_test_button_rect
         .expect("test button rendered after release");
     click_ui_button(&context, &mut app, reopen.center());
@@ -221,8 +283,9 @@ fn microphone_test_button_stops_after_neutral_gain_ack_and_reopens() {
         view.microphone_source_identity = Some("wasapi:chosen".into());
     }
     run_ui_frame(&context, &mut app, Vec::new());
-    assert!(app.microphone_saturation_badge_rect.is_some());
+    assert!(app.test_ui.microphone_saturation_badge_rect.is_some());
     let direct_stop = app
+        .test_ui
         .live_stop_button_rect
         .expect("real direct capture Stop button rendered");
     click_ui_button(&context, &mut app, direct_stop.center());
@@ -245,7 +308,7 @@ fn microphone_test_button_stops_after_neutral_gain_ack_and_reopens() {
         "stop may retain the last meter"
     );
     assert!(
-        app.microphone_saturation_badge_rect.is_none(),
+        app.test_ui.microphone_saturation_badge_rect.is_none(),
         "the real panel removes the stale saturation warning immediately after direct Stop"
     );
 }
@@ -253,8 +316,8 @@ fn microphone_test_button_stops_after_neutral_gain_ack_and_reopens() {
 #[test]
 fn actual_probe_spectra_stay_visible_across_discarded_egui_passes() {
     let spectrum = actual_probe_spectrum();
-    assert_eq!(spectrum.pre_gain.len(), 1025);
-    assert_eq!(spectrum.post_gain_limiter.len(), 1025);
+    assert_eq!(spectrum.pre_gain.len(), 64);
+    assert_eq!(spectrum.post_gain_limiter.len(), 64);
 
     let application = MicrophoneCycleApplication::default();
     {
@@ -290,7 +353,7 @@ fn actual_probe_spectra_stay_visible_across_discarded_egui_passes() {
     let size = egui::vec2(1200.0, 3000.0);
 
     let initial = run_ui_frame_at_size(&context, &mut app, Vec::new(), size);
-    assert_eq!(initial.visible_spectra.len(), 2);
+    assert_eq!(initial.visible_spectra.len(), 64);
     assert_eq!(
         app.view.microphone_source_identity.as_deref(),
         Some("wasapi:chosen")
@@ -305,8 +368,8 @@ fn actual_probe_spectra_stay_visible_across_discarded_egui_passes() {
         );
         assert_eq!(
             frame.visible_spectra.len(),
-            2,
-            "both clipped graph areas remain visible"
+            64,
+            "all spectrum bands remain visible"
         );
         for (before, after) in previous.iter().zip(&frame.visible_spectra) {
             assert!(before.min.distance(after.min) < 1.0);

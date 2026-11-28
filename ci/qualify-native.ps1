@@ -9,7 +9,7 @@ $PSNativeCommandUseErrorActionPreference=$false
 $repo=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..')).TrimEnd('\')
 function Get-QualificationRouting([string]$Reprise) {
     if($Reprise -and $Reprise -cnotin @('r1','r2','r3','r4','r5')){throw 'Only the explicitly authorized r1/r2/r3/r4/r5 qualification reprises are supported.'}
-    $original='C:\wb\native-qualif'
+    $original='C:\dev\whisper\local\wb\native-qualif'
     return [pscustomobject]@{root=$(if($Reprise){Join-Path $original ('reprise-'+$Reprise.Substring(1))}else{$original});original=$original;buildPrefix=$(if($Reprise){'qualif-'+$Reprise}else{'qualif'})}
 }
 function Get-QualificationBuildId([string]$Variant,[int]$Number,[string]$Reprise) {
@@ -682,9 +682,9 @@ function Invoke-QualificationReaderSelfTests([string]$FixtureRoot) {
     $state.monitorStarted=$true;$rejected=$false;try{Invoke-QualificationHealth $state -Force}catch{$rejected=$true}
     if(-not $rejected){throw '90 percent running sample accepted.'};Assert-ReaderStopped $state 'ValidateCommittedMemory';$checks++
     $route=Get-QualificationRouting 'r2'
-    if($route.root -cne 'C:\wb\native-qualif\reprise-2' -or $route.original -cne 'C:\wb\native-qualif'){throw 'r2 evidence root differs.'}
+    if($route.root -cne 'C:\dev\whisper\local\wb\native-qualif\reprise-2' -or $route.original -cne 'C:\dev\whisper\local\wb\native-qualif'){throw 'r2 evidence root differs.'}
     foreach($variant in @('cpu','gpu')){foreach($number in @(1,2)){if((Get-QualificationBuildId $variant $number 'r2') -cne "qualif-r2-$variant$number"){throw 'r2 build ID differs.'}}}
-    foreach($invalid in @('r5','R2','../reprise-2','C:/override')){$rejected=$false;try{$null=Get-QualificationRouting $invalid}catch{$rejected=$true};if(-not $rejected){throw 'Arbitrary reprise accepted.'}}
+    foreach($invalid in @('r6','R2','../reprise-2','C:/override')){$rejected=$false;try{$null=Get-QualificationRouting $invalid}catch{$rejected=$true};if(-not $rejected){throw 'Arbitrary reprise accepted.'}}
     $checks++
     "PASS W2 reader/CSV/cleanup/r2 fixture checks: $checks; fixtureRoot=$FixtureRoot"
 }
@@ -772,7 +772,7 @@ if($Stage -eq 'SelfTest') {
     if($overlay.differentBytes -ne 1 -or $overlay.regions[0].build1Region -ne '[missing]' -or $overlay.regions[0].otherRegion -ne '[outside-sections]'){throw 'PE outside-section difference witness failed.'}
     "PASS qualification thresholds, WHEA copy/inter-stage STOP, failed-start/cleanup closure and PE section/header/overlay differences; no compilation. selftestArtifacts=$testRoot";return
 }
-if($repo -ine 'C:\wt\build-natif-qualif' -or [IO.Path]::GetFullPath((Get-Location).Path).TrimEnd('\') -ine $repo){throw 'Qualification requires its exact dedicated worktree and cwd.'}
+if($repo -ine 'C:\dev\whisper' -or [IO.Path]::GetFullPath((Get-Location).Path).TrimEnd('\') -ine $repo){throw 'Qualification requires C:\dev\whisper as repository and working directory.'}
 Assert-QualificationPlainPath $repo;Assert-QualificationPlainPath $root
 Assert-QualificationCanStart $root
 if($RepriseId){

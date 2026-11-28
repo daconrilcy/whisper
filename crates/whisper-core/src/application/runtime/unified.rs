@@ -698,13 +698,10 @@ impl<P: ImportIoPort> ImportApplication<P> {
     ) -> Result<(), ApplicationError> {
         match event {
             ImportEvent::Published { job_id, generation } => {
-                if let Some(capture) = self.unified_captures.get(&key) {
-                    self.io
-                        .submit(ImportEffect::ScanHistory {
-                            destination: capture.destination.clone(),
-                        })
-                        .map_err(|error| self.fail(error))?;
-                }
+                let history_destination = self
+                    .unified_captures
+                    .get(&key)
+                    .map(|capture| capture.destination.clone());
                 self.view.message = Some(format!(
                     "Transcription micro publiée ({}:{})",
                     job_id.0,
@@ -719,6 +716,9 @@ impl<P: ImportIoPort> ImportApplication<P> {
                     session.phase = crate::ports::UnifiedSessionPhase::Complete;
                 }
                 self.unified_captures.remove(&key);
+                if let Some(destination) = history_destination {
+                    self.submit_published_history_refresh(destination);
+                }
             }
             ImportEvent::Failed { message, .. } => {
                 self.view.message = Some(format!("Échec de la transcription micro : {message}"));
@@ -747,6 +747,7 @@ impl<P: ImportIoPort> ImportApplication<P> {
             }
             _ => unreachable!("unified event group already selected"),
         }
+        self.schedule_next_queue_intent()?;
         Ok(())
     }
 

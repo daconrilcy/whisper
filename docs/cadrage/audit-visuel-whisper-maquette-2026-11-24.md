@@ -1,0 +1,101 @@
+Avancée : comparaison de la dernière capture Windows et de la maquette jointe.
+Blocage : les deux images montrent des états différents et le DPI de la capture Windows est inconnu.
+Décision : traiter les écarts de composition et de style ci-dessous lors d’un prochain passage UI, en conservant les parcours validés.
+
+# Whisper — Audit visuel du 24 novembre 2026
+
+## Sources et méthode
+
+- **Capture Whisper** (pièce jointe 1) : `codex-clipboard-8f3825a8-023f-47dc-9166-c0e484cf639e.png`, **2560 × 1491 px**. File vide, test micro arrêté, moteur effectif non communiqué. La barre de titre Windows est hors du cadrage visible.
+- **Maquette** (pièce jointe 2) : `codex-clipboard-d2cac7a0-da66-4982-959d-693566198217.png`, **1536 × 864 px**. Elle illustre un bandeau de reprise, un affichage micro coloré et un historique enrichi.
+- Bords, tailles et emplacements relevés sur les images à quelques pixels près. Les rapports largeur/largeur comparent les proportions malgré les résolutions différentes. Les couleurs hexadécimales sont des **pixels échantillonnés**, pas des valeurs globales pour les fonds dégradés ni des mesures de contraste WCAG. La hauteur visible des glyphes est un repère visuel : famille, corps, graisse exacte et équivalence en unités logiques ne se déduisent pas d’un PNG.
+- Références produit : [brief](brief-ui-transcripteur-maquette.md) et [design](design-ui-transcripteur-maquette.md), notamment UI-01/02/04/05/07, SPE-01/02, VIS-01, ACC-01 et REQ-12. La maquette donne une direction visuelle ; les décisions du brief régissent les parcours et les données.
+
+## Maquette HD — Référence visuelle actualisée
+
+Le fichier fourni ensuite, **`maquette_whisper_accueil_dark.png`**, mesure **1980 × 1114 px**. Il devient la référence visuelle pour les prochaines comparaisons. Les tableaux historiques ci-dessous restent rattachés à la maquette initiale de 1536 × 864 px et à la même capture de Whisper. La nouvelle pièce jointe définit une apparence ; les textes et contrôles représentés conservent le statut fixé par le brief.
+
+Les dimensions HD ci-dessous sont mesurées approximativement sur l’image. La colonne à 1536 px utilise une mise à l’échelle uniforme (facteur 1536/1980 ≈ 0,776). Elle permet la comparaison avec les mesures précédentes et ne fixe ni le DPI ni les tailles de contrôle en unités logiques.
+
+| Repère | Maquette HD en px | Ramené à 1536 px de largeur |
+|---|---:|---:|
+| Retraits latéraux / espace entre les deux cartes | ≈ 46 / 26 | ≈ 36 / 20 |
+| Chaque carte principale | ≈ 932 × 398 | ≈ 723 × 309 |
+| Zone intérieure de sélection | ≈ 875 × 267 | ≈ 679 × 207 |
+| Bouton « Importer et transcrire » | ≈ 315 × 48 | ≈ 244 × 37 |
+| Sélecteur micro / actualisation attenante | ≈ 806 × 56 / 54 × 56 | ≈ 625 × 43 / 42 × 43 |
+| Bouton « Démarrer le micro » | ≈ 299 × 68 | ≈ 232 × 53 |
+| Bandeau de reprise : bouton principal / secondaire | ≈ 201 × 45 / 103 × 45 | ≈ 156 × 35 / 80 × 35 |
+| Boutons « Copier » et « Ouvrir » de l’historique | ≈ 116 × 45 chacun | ≈ 90 × 35 chacun |
+| Écart vertical entre les cartes et l’historique / hauteur d’une ligne | ≈ 19 / 71 | ≈ 15 / 55 |
+
+La géométrie à taille comparable confirme les écarts déjà relevés : gouttières latérales, sélection centrée, commandes micro sur une ligne commune, CTA plus hauts et historique structuré horizontalement. La hiérarchie typographique reste marquée par des titres blancs et gras et un texte secondaire bleu atténué. La police et sa graisse exacte restent à déterminer.
+
+**Palette HD.** Pixels RGB relevés dans le fichier original, avec coordonnées depuis le coin supérieur gauche. Les dégradés font varier les valeurs autour de ces points.
+
+| Surface | Coordonnées | Couleur HD | Échantillon de la maquette initiale |
+|---|---:|---|---|
+| Fond périphérique | 20, 602 | `#000710` | `#050A14` |
+| Fond supérieur | 1160, 15 | `#001932` | `#101D35` |
+| Partie haute d’une carte | 650, 208 | `#001E38` | `#18233B` |
+| Sélecteur de source micro | 1600, 340 | `#00223B` | Non relevé |
+| Bouton d’import | 400, 525 | `#686EFF` | `#5052FE` |
+| Bouton de démarrage micro | 1500, 507 | `#FF7372` | `#FE5659` |
+| Bouton d’historique | 1630, 734 | `#002744` | `#1B253D` |
+| Badge vert d’historique | 790, 722 | `#005241` | `#0C4C3F` |
+
+La version HD présente un fond et des surfaces davantage teintés de bleu, avec des accents d’import et de capture plus clairs aux points échantillonnés. Pour une prochaine comparaison, utiliser cette palette et les repères normalisés. Comparer les boutons dans le même état et la géométrie au même viewport logique.
+
+## Écarts et corrections proposées
+
+| ID / priorité | Capture Whisper → maquette | Correction observable |
+|---|---|---|
+| **V01 · haute — Grille et marges** | Cartes à **x ≈ 0 et 1288**, largeurs ≈ **1273/1272 px**, hauteurs ≈ **437 px**. Maquette à **x ≈ 36 et 778**, largeurs ≈ **722 px** chacune, hauteurs ≈ **309 px**. La symétrie est acquise. En revanche, la référence ménage **36 px** de chaque côté (**2,34 %** de la largeur) et **21 px** entre les cartes (≈ **1,37 %**, contre ≈ **0,6 %**). Les cartes et l’historique actuels touchent les bords ; la carte Import reste vide sous ses actions sur ≈ **260 px**, soit **59 %** de sa hauteur. | Donner un même retrait latéral à l’en-tête, aux cartes, à la file et à l’historique. Conserver les cartes équilibrées et redistribuer le contenu verticalement. À 1536 × 864 unités logiques, prendre 36 de retrait et 20–22 d’entrecolonne comme repères ; empiler sous 1200 selon le brief. |
+| **V02 · haute — Palette, bordures et relief** | Fond actuel uniforme `#0A1122`, surfaces d’en-tête/cartes `#141E32` et bord de carte `#304360`. La maquette combine un fond proche de `#050A14` sur les côtés, une lumière bleue en haut (`#101D35` à un point), des cartes nuancées (`#18233B`, `#162239` en partie haute) et un bord plus discret (`#23304A` au sommet). Coins des grandes cartes actuelles **≈ 2–3 px** contre **≈ 13–15 px**. Pas d’enceinte intérieure identifiable dans Import ; la référence a un contour bleu pointillé arrondi. | Appliquer une palette cohérente par type de surface, des bordures fines moins saillantes et des rayons distincts pour cartes, champs, boutons et badges. Introduire une zone de sélection visuellement délimitée. Faire ressortir le CTA micro avec un halo contenu lorsqu’il est disponible. |
+| **V03 · haute — Typographie et en-tête** | « Whisper » a une empreinte proche dans les deux images (≈ **22 px** de haut), mais la capture utilise une graisse fine et un gris atténué ; la maquette emploie un blanc marqué et une graisse forte. Les titres de carte actuels mesurent ≈ **22 px** visuellement contre ≈ **17–18 px** dans la maquette : ils sont plus grands mais moins affirmés. Texte secondaire et contrôles actuels sont souvent du même gris et de taille proche. La référence différencie nettement marque, titres, secondaire bleuté et libellés d’action. Préférence/moteur et « Prêt » sont actuellement alignés à gauche dans du texte fin ; la référence groupe moteur, sortie et icônes à droite, avec une pastille d’état et un pictogramme de dossier. | Définir des styles partagés pour marque, titres, texte courant et secondaire. Renforcer poids et contraste des titres ; utiliser un secondaire bleuté distinct. Garder la marque à gauche, regrouper le statut et les raccourcis à droite et préserver la distinction entre préférence et moteur effectif. Distinguer les cibles icônes par leur forme et nom accessible. |
+| **V04 · haute — Carte Import** | Titre, aide, libellé du champ et commandes forment un bloc tassé en haut à gauche. Champ noir ≈ **1110 × 24 px** et « Parcourir… » gris ≈ **92 × 23 px**. Bouton principal ≈ **166 × 23 px**, soit **13 %** de la carte, suivi de « Autres » dans un autre bouton gris. La maquette a une icône dans un disque de **44 px**, une zone intérieure ≈ **679 × 207 px** et un CTA centré ≈ **244 × 36 px**, soit **34 %** de la carte, avec icône et violet vif (pixel `#5052FE`), contre `#393078` dans l’état capturé. | Composer un en-tête icône/titre/sous-titre, puis une zone de sélection centrée et clairement interactive. Conserver le champ et la sélection de fichier dans cette zone. Présenter le CTA et son menu « Importer seulement » comme une même commande scindée. Comparer les couleurs à état équivalent et prévoir des styles lisibles pour les états actif, indisponible et focus. |
+| **V05 · haute — Carte Microphone** | Séquence actuelle verticale : actualiser, source, tester, appareil prévu, spectre, gain, démarrer, message. Sélecteur gris ≈ **292 × 23 px** (≈ **23 %** de la carte) ; maquette ≈ **625 × 43 px** (≈ **87 %**) avec l’actualisation à droite dans une cible d’environ **42 × 43 px**. Capsule inactive échantillonnée `#3A4D69`, taille ≈ **15–16 × 32 px** contre ≈ **7–8 × 23 px** dans la référence ; celle-ci présente un fond de bandes plus discret et des bandes vert/turquoise lorsqu’elles sont actives. CTA déjà centré, mais ≈ **312 × 22 px**, soit **25 %** de la carte, contre ≈ **231 × 52 px**, soit **32 %**. Il est plat, rayon ≈ **3 px**, et rouge sombre (`#642228`) dans la capture ; la maquette le montre corail (`#FE5659`), arrondi en pilule, avec icône et halo. | Donner la largeur au sélecteur, lui accoler l’actualisation, rendre les bandes plus fines et le CTA plus haut et identifiable. Regrouper test, gain, source prévue et légendes dans une zone secondaire cohérente. Donner au message « Test microphone arrêté » un traitement de statut neutre lorsque cet arrêt est normal. Conserver la vraie mesure des 64 bandes et l’accessibilité du gain et de l’arrêt. |
+| **V06 · moyenne — File vide** | Rectangle autonome ≈ **300 × 59 px**, visuellement du même rang qu’un titre de section. Rien d’équivalent dans la maquette ; l’historique y commence **15 px** sous les cartes. Dans la capture, il commence **84 px** sous les cartes, dont **59 px** occupés par la file vide. | Afficher le compteur vide dans un traitement compact qui laisse l’historique proche des cartes. Préserver la visibilité des lignes et actions lorsque la file contient du travail. |
+| **V07 · haute — Historique** | Le panneau occupe maintenant la largeur, mais les premières lignes sont des rectangles fermés à bord gris (`#3C3C3C`), généralement **≈ 81–112 px** de haut et séparés par **≈ 13 px**. Les informations restent groupées dans les **≈ 500 premiers px** (≈ **20 %** de la largeur). La maquette emploie cinq lignes d’environ **55 px**, de fins séparateurs horizontaux, des icônes de type dans des carrés arrondis **≈ 35 × 35 px**, titres blancs, badges colorés (ex. fond vert `#0C4C3F`) et commandes alignées à droite (fond `#1B253D` échantillonné). L’en-tête actuel n’a ni icône ni sous-titre ; les lignes mêlent liens bleus, statut texte et mention « Export » rouge. | Structurer chaque ligne en type/source, statut et actions utiles. Utiliser un séparateur discret, un badge avec libellé, des commandes alignées et un traitement de troncature pour les noms longs. Garder accessibles les deux liens vers leurs dossiers respectifs quand ils existent. Examiner « Publiée » face au libellé « Traité » du brief et rendre l’information d’export neutre hors erreur. Ne pas réserver des colonnes vides aux métadonnées illustratives. |
+
+## Organisation générale et ordre de lecture
+
+Les coordonnées ci-dessous partent du haut de chaque image. Elles servent à comparer l’ordre et l’occupation de l’écran. La capture Windows est recadrée et la maquette montre un incident ; comparer les positions verticales relatives aux blocs voisins.
+
+| Zone | Organisation de Whisper | Organisation de la maquette et écart à corriger |
+|---|---|---|
+| Cadre et alignements | En-tête, carte Import et historique démarrent au bord gauche ; le bord droit de la carte Micro et de l’historique arrive au bord de l’image. Les contenus internes démarrent à ≈ 16 px du bord des cartes. | Une même grille aligne marque, bandeau et panneaux de x ≈ 36 à 1500. Les contenus des cartes commencent ≈ 22 px après leur bord. Créer ce cadre commun pour distinguer le fond des panneaux et donner de la respiration aux quatre côtés. |
+| En-tête | Logo, nom, sous-titre, préférence de calcul, moteur effectif et « Prêt » forment une suite à gauche. À droite, la roue dentée précède « Dossier de sortie ». | La zone gauche contient uniquement la marque et le sous-titre. À droite, l’ordre est moteur → dossier → icônes. Prévoir un groupe d’état compact puis les raccourcis, avec des espacements qui rendent les groupes distincts. |
+| Entre l’en-tête et les cartes | Les cartes démarrent à y ≈ 65. Aucun message de reprise n’est visible. | Le bandeau d’incident occupe y ≈ 86–138 ; icône et texte à gauche, deux actions à droite. Les cartes démarrent 14 px plus bas. Définir un emplacement pour les avis applicables, sans réserver une rangée vide au repos ni reproduire une reprise micro hors périmètre. |
+| Deux cartes d’entrée | Les cartes, côte à côte et de même hauteur, occupent y ≈ 65–502. À gauche, le parcours est tassé en haut ; à droite, les commandes dessinent une longue colonne verticale. Les deux CTA sont à des niveaux différents (y ≈ 219 et 432). | Cartes jumelles à y ≈ 152–461. Chacune ouvre par un pictogramme, un titre et un sous-titre alignés. À gauche, zone de sélection et CTA sont centrés dans une enceinte ; à droite, source pleine largeur, actualisation attenante, spectre puis CTA centré. Les deux CTA se trouvent dans la partie basse, à des niveaux proches (y ≈ 389 et 362). Retrouver ces deux parcours lisibles dès le premier regard, avec une zone secondaire pour les réglages micro. |
+| File puis historique | Le bloc de file vide occupe une rangée dédiée (y ≈ 514–573), puis l’historique démarre à y ≈ 586. Sous son titre, chaque entrée empile ses liens et son statut près du bord gauche. | L’historique démarre ≈ 15 px sous les cartes et réemploie toute la grille : icône, titre et sous-titre en tête, puis une ligne horizontale par entrée. Le contenu se lit de gauche à droite, avec type/source, statut et actions. Rapprocher l’historique en cas de file vide et distribuer ses informations sur la largeur. Conserver les vrais états de file et les liens existants. |
+
+## Inventaire bouton par bouton
+
+Tailles approximatives de la surface visible, en pixels dans chaque image. Un aspect grisé ou un contour de mise en évidence renseigne sur le rendu capturé ; il ne permet pas de déduire à lui seul le comportement, le focus clavier ou la taille de la cible interactive.
+
+| Commande | Capture Whisper | Maquette | Écart et traitement à prévoir |
+|---|---|---|---|
+| **Dossier de sortie** | Tout à droite, après l’engrenage. Rectangle gris ≈ 131 × 23 px, coins peu marqués, texte seul. | Avant les icônes, dossier blanc suivi du libellé, à l’intérieur du groupe de droite. | Rétablir l’ordre du groupe, ajouter le pictogramme, centrer icône et texte sur la même hauteur que les réglages. |
+| **Configuration avancée** | Engrenage gris sur bouton compact ≈ 25 × 23 px. | Deux engrenages clairs dans des cibles arrondies ≈ 30 × 32 px chacune. | Donner à l’engrenage existant le style d’une commande d’en-tête. La seconde icône est un constat graphique ; son rôle reste indéterminé. |
+| **Reprendre la session / Ignorer** | Absents dans l’état capturé. | À droite du bandeau : ≈ 155 × 34 px ambre avec texte sombre et ≈ 79 × 34 px ardoise avec texte clair, coins arrondis. | Reprendre le contraste entre action principale et secondaire pour les incidents pris en charge. Le visuel n’ajoute aucun parcours de reprise micro générique. |
+| **Parcourir…** | Petit rectangle gris ≈ 92 × 23 px, à droite d’un champ noir. | Aucun bouton « Parcourir… » distinct. La grande zone intérieure porte le geste de sélection. | Intégrer la sélection de fichier à la zone centrale, avec une commande de sélection clairement visible. |
+| **Importer et transcrire** | ≈ 166 × 23 px, violet sombre, texte seul, aligné sous le champ à gauche, faible rayon. | ≈ 244 × 36 px, violet vif, rayon ≈ 13 px, icône blanche et texte centré, en bas de la zone de sélection. | Agrandir et centrer l’action, donner du volume au bouton et différencier clairement les états disponible, indisponible et focus. |
+| **Autres / Importer seulement** | Bouton gris séparé ≈ 58 × 23 px, libellé « Autres ». Le menu est fermé dans la capture. | Aucun menu d’import séparé visible ; le contrôle « Langue : Auto » est une autre commande. | Suivre le bouton scindé du brief : partie principale violette et chevron adjacent pour « Importer seulement », avec un libellé accessible. |
+| **Langue : Auto** | Aucun sélecteur visible. | Pilule ardoise ≈ 156 × 36 px, globe à gauche et chevron à droite, au-dessus du CTA. | Repère graphique de commande secondaire. Aucune exigence de réglage de langue n’est déduite de l’image. |
+| **Source microphone** | Sélecteur gris ≈ 292 × 23 px, libellé « Source microphone » à gauche, petit chevron. | Champ bleu nuit bordé ≈ 625 × 43 px, icône micro, texte clair et chevron à droite. | Passer à un sélecteur visuellement dominant, avec une largeur qui s’adapte à la carte et un focus identifiable. |
+| **Actualiser les microphones** | Bouton texte gris ≈ 203 × 22 px sur une ligne séparée au-dessus de la source. | Carré bordé ≈ 42 × 43 px, deux flèches circulaires, juste à droite du sélecteur. | Aligner l’actualisation à côté de la source. Garder un nom accessible et un indice visuel pour cette commande à icône. |
+| **Tester le microphone** | ≈ 163 × 22 px, texte sur fond gris avec contour clair dans la capture, entre source et appareil prévu. | Aucune commande équivalente visible. | Conserver le test comme action secondaire, groupée avec les réglages et de poids visuel inférieur au CTA de capture. |
+| **Démarrer le micro** | Centré, ≈ 312 × 22 px, rouge sombre, coins ≈ 3 px, sans pictogramme. Le rendu est estompé. | Centré, ≈ 231 × 52 px, corail, rayon ≈ 26 px, icône micro blanche, texte plus marqué et halo. | Augmenter la hauteur et le rayon, ajouter le pictogramme et définir les couleurs par état. La capture ne permet pas d’évaluer l’action d’arrêt. |
+| **Actions d’historique** | Liens bleus source et résultat disposés à gauche, généralement sur deux lignes. Aucun groupe de commandes visible à droite. | « Voir tout » avec chevron dans l’en-tête ; par ligne, « Copier » et « Ouvrir » dans des boutons ≈ 89 × 34 px avec pictogramme, puis points de suspension. | Donner une colonne stable aux actions existantes et rendre les destinations source/TXT explicites. Les actions supplémentaires de la maquette restent des constats. |
+
+## Écarts d’état ou de périmètre
+
+- **Bandeau ambre** : la maquette présente un incident ; la capture ne présente pas ce scénario. Son absence au repos n’est pas un défaut. Pour un incident réellement pris en charge, comparer séparément la visibilité et le style du message et de ses actions.
+- **Couleur des CTA et activité du spectre** : les commandes et mesures sont montrées dans des états différents. Les teintes relevées décrivent les images ; isoler géométrie, contraste, focus et couleurs en comparant les mêmes états. Le spectre doit représenter des bandes fréquentielles réelles.
+- **Import** : la zone pointillée, l’icône et l’alignement sont des repères de style. Le glisser-déposer, la sélection multiple et le sélecteur « Langue : Auto » de la maquette ne constituent pas des exigences du brief.
+- **Données et actions** : aucun GPU, modèle, extrait, date ou durée ne doit être inventé. « Copier », « Voir tout », le menu de ligne et le second engrenage sont visibles sur la maquette ; leur présence sur l’image seule n’établit pas leurs parcours. « Ouvrir » est déjà remplacé par des liens à cible explicite selon le brief. Le chrome Windows standard est conservé.
+
+## Critère de comparaison après corrections
+
+Comparer à **1536 × 864 unités logiques à 100 %**, d’abord au repos avec une file vide et quelques entrées réelles, puis fichier sélectionné et micro actif. Vérifier la grille, les zones internes, les familles de boutons, la hiérarchie des titres et la densité de l’historique. Refaire l’observation à **1024 × 720**, puis à **150 % et 200 %**, avec des noms longs et au clavier pour le focus. Vérifier les incidents dans leurs scénarios dédiés. Cet audit porte sur les deux images jointes.

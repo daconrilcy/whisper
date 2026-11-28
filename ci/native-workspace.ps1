@@ -1,7 +1,7 @@
 # Shared by the native driver and its guard. No work is performed by dot-sourcing.
 function Get-NativeWorkspacePath([string]$Variant) {
     if ($Variant -cnotin @('cpu','gpu')) { throw 'Native workspace requires cpu or gpu.' }
-    return [IO.Path]::GetFullPath("C:/wb/native/$Variant").TrimEnd('\')
+    return [IO.Path]::GetFullPath("C:/dev/whisper/local/wb/native/$Variant").TrimEnd('\')
 }
 
 function Assert-NativeWorkspacePath([string]$Path, [string]$Variant) {

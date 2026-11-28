@@ -325,6 +325,7 @@ impl<P: ImportIoPort> ImportApplication<P> {
                 {
                     return Err(ApplicationError::InvalidCommand);
                 }
+                self.schedule_automatic_final_history_refresh(identity)?;
                 if is_current_view
                     && let Some(view) = self.view.automatic_final_transcription.as_mut()
                 {
@@ -345,6 +346,69 @@ impl<P: ImportIoPort> ImportApplication<P> {
             _ => unreachable!("automatic final event group already selected"),
         }
         Ok(())
+    }
+
+    pub(super) fn schedule_automatic_final_history_refresh(
+        &mut self,
+        identity: CommandIdentity,
+    ) -> Result<(), ApplicationError> {
+        let destination = self
+            .automatic_final_state
+            .as_ref()
+            .filter(|state| {
+                state.request.job_id == identity.job_id
+                    && state.request.generation == identity.generation
+            })
+            .map(|state| state.request.destination.clone())
+            .ok_or(ApplicationError::InvalidCommand)?;
+        self.submit_published_history_refresh(destination);
+        Ok(())
+    }
+
+    pub(super) fn retry_automatic_final_history_refresh(&mut self) {
+        let Some(destination) = self.pending_history_refresh_retry.pop_front() else {
+            return;
+        };
+        self.refresh_history_scan_state(&destination);
+        if let Err(error) = self.submit_history_scan(&destination) {
+            self.refresh_history_scan_state(&destination);
+            self.view.message = Some(format!(
+                "Transcription publiée ; actualisation de l’historique impossible pour {destination} après une nouvelle tentative : {error:?}. Relancez l’actualisation depuis l’historique."
+            ));
+            return;
+        }
+        if self.view.message.as_deref().is_some_and(|message| {
+            message.starts_with("Transcription publiée ; actualisation de l’historique en attente")
+        }) {
+            self.view.message = None;
+        }
+    }
+
+    pub(super) fn submit_published_history_refresh(&mut self, destination: String) {
+        match self.submit_history_scan(&destination) {
+            Ok(()) => {}
+            Err(error) => {
+                let retry_already_queued =
+                    self.pending_history_refresh_retry.contains(&destination);
+                let retry_budget_available =
+                    self.pending_history_refresh_retry.len() < super::MAX_PARAKEET_CAPTURE_VIEWS;
+                if !retry_already_queued && retry_budget_available {
+                    self.pending_history_refresh_retry
+                        .push_back(destination.clone());
+                }
+                if retry_already_queued || retry_budget_available {
+                    self.refresh_history_scan_state(&destination);
+                    self.view.message = Some(format!(
+                        "Transcription publiée ; actualisation de l’historique en attente pour {destination}. Une nouvelle tentative sera faite automatiquement : {error:?}"
+                    ));
+                } else {
+                    self.refresh_history_scan_state(&destination);
+                    self.view.message = Some(format!(
+                        "Transcription publiée ; actualisation impossible pour {destination} : budget de nouvelles tentatives atteint ({error:?}). Relancez l’actualisation depuis l’historique."
+                    ));
+                }
+            }
+        }
     }
 
     fn maybe_publish_automatic_final(&mut self) -> Result<(), ApplicationError> {

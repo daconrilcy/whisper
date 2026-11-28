@@ -33,6 +33,10 @@ struct SnapshotRecord {
     source_len: u64,
     source_sha256: [u8; 32],
     source_samples: u64,
+    #[serde(default)]
+    original_file_identity: Option<String>,
+    #[serde(default)]
+    original_created_unix_ms: Option<u128>,
     #[serde(default = "legacy_strategy")]
     strategy: whisper_core::parakeet_session::TranscriptionStrategy,
 }
@@ -180,6 +184,14 @@ impl SourceBinding {
                 return Err(format!("SourceUnavailable: source metadata: {error}"));
             }
         };
+        let original_file_identity = match source_file_identity(&source) {
+            Ok(identity) => identity,
+            Err(error) => {
+                let _ = registry.release(request.job_id, request.generation, &destination);
+                return Err(error);
+            }
+        };
+        let original_created_unix_ms = before.created().ok().and_then(system_time_unix_millis);
 
         let mut partial = match OpenOptions::new()
             .read(true)
@@ -314,6 +326,8 @@ impl SourceBinding {
             source_len: copied,
             source_sha256,
             source_samples,
+            original_file_identity,
+            original_created_unix_ms,
             strategy: request.strategy,
         };
         if let Err(error) = write_record_new(&record_path, &record) {
@@ -428,6 +442,14 @@ impl SourceBinding {
 
     pub fn source_samples(&self) -> u64 {
         self.record.source_samples
+    }
+
+    pub fn original_file_identity(&self) -> Option<&str> {
+        self.record.original_file_identity.as_deref()
+    }
+
+    pub fn original_created_unix_ms(&self) -> Option<u128> {
+        self.record.original_created_unix_ms
     }
 
     pub fn strategy(&self) -> whisper_core::parakeet_session::TranscriptionStrategy {
@@ -577,11 +599,14 @@ impl SourceBinding {
         job_id: JobId,
         generation: Generation,
     ) -> Result<(), String> {
+        let canonical_destination = fs::canonicalize(destination)
+            .map_err(|error| format!("StorageUnavailable: canonical destination: {error}"))?;
+        let canonical_destination_identity = canonical_destination.to_string_lossy();
         let registry = SnapshotRegistry::new(registry_root);
         let entry = registry.read_entries()?.into_iter().find(|entry| {
             entry.job_id == job_id
                 && entry.generation == generation
-                && entry.destination == destination.to_string_lossy()
+                && entry.destination == canonical_destination_identity.as_ref()
         });
         let Some(entry) = entry else {
             return Ok(());
@@ -589,8 +614,9 @@ impl SourceBinding {
         if entry.status == RegistryStatus::Retiring {
             return resume_retirement(&registry, &entry);
         }
-        let binding = Self::reopen_for_identity(registry_root, destination, job_id, generation)?
-            .ok_or_else(|| {
+        let binding =
+            Self::reopen_for_identity(registry_root, &canonical_destination, job_id, generation)?
+                .ok_or_else(|| {
                 "SourceSnapshotOrphaned: bound files are missing; explicit recovery required"
                     .to_owned()
             })?;
@@ -926,6 +952,8 @@ fn resume_retirement(registry: &SnapshotRegistry, entry: &RegistryEntry) -> Resu
         source_len: 0,
         source_sha256: [0; 32],
         source_samples: 0,
+        original_file_identity: None,
+        original_created_unix_ms: None,
         strategy: legacy_strategy(),
     };
     registry.finish_retirement(&record)
@@ -1469,6 +1497,27 @@ fn open_read_exclusive(path: &Path) -> io::Result<File> {
         options.share_mode(0x0000_0001);
     }
     options.open(path)
+}
+
+#[cfg(windows)]
+fn source_file_identity(file: &File) -> Result<Option<String>, String> {
+    let identity = crate::windows_file_identity::identity_for_handle(file, false)?;
+    Ok(Some(format!(
+        "{:016x}:{}",
+        identity.volume_serial,
+        hex_bytes(&identity.file_id)
+    )))
+}
+
+#[cfg(not(windows))]
+fn source_file_identity(_file: &File) -> Result<Option<String>, String> {
+    Ok(None)
+}
+
+fn system_time_unix_millis(time: std::time::SystemTime) -> Option<u128> {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_millis())
 }
 
 fn open_verified_snapshot(path: &Path, record: &SnapshotRecord) -> Result<File, String> {

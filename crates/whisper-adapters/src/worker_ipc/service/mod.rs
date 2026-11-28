@@ -342,6 +342,15 @@ pub(super) fn import_effect_identity(effect: &ImportEffect) -> Option<(JobId, u6
         | ImportEffect::RemoveQueued {
             job_id, generation, ..
         }
+        | ImportEffect::SetQueueIntent {
+            job_id, generation, ..
+        }
+        | ImportEffect::SuspendQueueIntent {
+            job_id, generation, ..
+        }
+        | ImportEffect::SetQueueStatus {
+            job_id, generation, ..
+        }
         | ImportEffect::ResolveImportPublication {
             job_id, generation, ..
         }
@@ -371,6 +380,7 @@ pub(super) fn import_effect_identity(effect: &ImportEffect) -> Option<(JobId, u6
         | ImportEffect::StartDirectLive(request)
         | ImportEffect::StartUnifiedLive(request) => (request.job_id, request.generation),
         ImportEffect::Enqueue(request)
+        | ImportEffect::EnqueueForTranscription(request)
         | ImportEffect::ProcessQueued(request)
         | ImportEffect::Prepare(request)
         | ImportEffect::StartWorker(request) => (request.job_id, request.generation),
@@ -379,6 +389,18 @@ pub(super) fn import_effect_identity(effect: &ImportEffect) -> Option<(JobId, u6
             (automatic.request.job_id, automatic.request.generation)
         }
         ImportEffect::ResumeInterrupted { request, .. } => (request.job_id, request.generation),
+        ImportEffect::ReprocessHistoryTreatment(operation) => {
+            (operation.request.job_id, operation.request.generation)
+        }
+        ImportEffect::DuplicateHistoryAudio(operation) => {
+            (operation.request.job_id, operation.request.generation)
+        }
+        ImportEffect::PrepareCascadeRemoval(request) => {
+            (request.target.job_id, request.target.generation)
+        }
+        ImportEffect::ConfirmCascadeRemoval(operation)
+        | ImportEffect::CancelCascadeRemoval(operation)
+        | ImportEffect::RetryCascadeRemoval(operation) => (operation.job_id, operation.generation),
         ImportEffect::ConfirmDuplicateImport { prompt, .. } => {
             (prompt.request.job_id, prompt.request.generation)
         }
@@ -386,6 +408,7 @@ pub(super) fn import_effect_identity(effect: &ImportEffect) -> Option<(JobId, u6
         | ImportEffect::ConfirmSourceSnapshotRecovery
         | ImportEffect::ScanQueue { .. }
         | ImportEffect::ScanHistory { .. }
+        | ImportEffect::SetHistoryDisplayName { .. }
         | ImportEffect::ResumeReplacementCleanup { .. } => return None,
     };
     Some((identity.0, identity.1.get()))

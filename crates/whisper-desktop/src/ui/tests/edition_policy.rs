@@ -35,7 +35,9 @@ fn turbo_composition_rejects_parakeet_projection_preference_and_inspection() {
     event_sender
         .send(ModelPreferenceEvent::Initialized {
             model: Some(ModelId::ParakeetTdt06BV3),
+            model_origin: whisper_core::path_settings::PreferenceOrigin::Explicit,
             startup_compute: whisper_core::path_settings::StartupComputePreference::FollowProbe,
+            compute_origin: whisper_core::path_settings::PreferenceOrigin::Explicit,
             notice: None,
         })
         .unwrap();

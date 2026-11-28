@@ -150,8 +150,8 @@ function Invoke-NativeWorkspaceTests([string]$Root) {
     New-Item -ItemType Directory -Path $fixture -Force | Out-Null
     $checks=0
     foreach ($variant in @('cpu','gpu')) {
-        $null=Assert-NativeWorkspacePath ("C:/wb/native/$variant") $variant; $checks++
-        foreach ($bad in @("C:/wb/native/$variant-other","C:/wb/native/$variant/child",'C:/outside')) {
+        $null=Assert-NativeWorkspacePath ("C:/dev/whisper/local/wb/native/$variant") $variant; $checks++
+        foreach ($bad in @("C:/dev/whisper/local/wb/native/$variant-other","C:/dev/whisper/local/wb/native/$variant/child",'C:/outside')) {
             $rejected=$false; try { Assert-NativeWorkspacePath $bad $variant | Out-Null } catch { $rejected=$true }
             if (-not $rejected) { throw 'Workspace exact-path negative control failed.' }; $checks++
         }

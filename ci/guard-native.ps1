@@ -14,26 +14,26 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $PSNativeCommandUseErrorActionPreference = $false
 
-function Assert-DedicatedWorktree([string]$WorkingDirectory, [string]$RepositoryRoot) {
+function Assert-CampaignRepository([string]$WorkingDirectory, [string]$RepositoryRoot) {
     $mainRoot = [IO.Path]::GetFullPath('C:/dev/whisper').TrimEnd('\', '/')
     foreach ($path in @($WorkingDirectory, $RepositoryRoot)) {
         $full = [IO.Path]::GetFullPath($path).TrimEnd('\', '/')
-        if ($full.Equals($mainRoot, [StringComparison]::OrdinalIgnoreCase)) {
-            throw 'Campaign refused in the main repository root C:/dev/whisper; use a dedicated worktree.'
+        if (-not $full.Equals($mainRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Campaign requires repository and working directory C:/dev/whisper.'
         }
     }
 }
 
-# Reject both a main-root cwd and a main-checkout script before campaign side effects.
-Assert-DedicatedWorktree (Get-Location).ProviderPath (Join-Path $PSScriptRoot '..')
+# Check both paths before any campaign side effects.
+Assert-CampaignRepository (Get-Location).ProviderPath (Join-Path $PSScriptRoot '..')
 
 
 $script:Repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path.TrimEnd('\')
 $script:ProfilesPath = Join-Path $PSScriptRoot 'native-profiles.json'
 function Resolve-NativeSharedCargoTarget([string]$RepositoryRoot, [string]$DeclaredTarget) {
-    Assert-DedicatedWorktree $RepositoryRoot $RepositoryRoot
+    Assert-CampaignRepository $RepositoryRoot $RepositoryRoot
     if ($DeclaredTarget -cne 'target/parakeet-tests/cargo-shared') {
-        throw 'Profile registry shared Cargo target must be the dedicated worktree-relative path target/parakeet-tests/cargo-shared.'
+        throw 'Profile registry shared Cargo target must be the repository-relative path target/parakeet-tests/cargo-shared.'
     }
     return [IO.Path]::GetFullPath((Join-Path $RepositoryRoot $DeclaredTarget)).TrimEnd('\')
 }
@@ -1101,6 +1101,7 @@ function Get-ValuesDocument([string]$Path, [object]$Profile) {
         $fullPath = Get-FullPath ([string]$asset.path)
         $allowed = $false
         foreach ($root in $script:AllowedReadRoots) { if (Test-InRoot $fullPath $root) { $allowed = $true; break } }
+        if (Test-InRoot $fullPath (Join-Path $script:Repo 'local')) { $allowed = $false }
         if (-not $allowed) { throw "Input '$($asset.key)' is outside the explicit read-only source roots: $fullPath" }
         Assert-NoReparseChain $fullPath "input $($asset.key)"
         $validatedFiles = [Collections.Generic.List[object]]::new()
@@ -1526,7 +1527,9 @@ function Add-NativeProtectedRootWatches([System.Collections.Generic.List[object]
 
 function Get-RunWatchSpecs([string]$Lot, [string[]]$AdditionalProtectedRoots = [string[]](Get-NativeProtectedRoots)) {
     $specs = [Collections.Generic.List[object]]::new()
-    Add-SplitTreeWatches $specs $script:Repo @('.git','target')
+    # Qualification logs and archived junctions live under local/. The active
+    # workspace and the protected native roots are registered individually.
+    Add-SplitTreeWatches $specs $script:Repo @('.git','target','local')
     $repoTarget = Join-Path $script:Repo 'target'
     Register-Watch $specs $repoTarget $false
     foreach ($child in (Get-ChildItem -LiteralPath $repoTarget -Directory -Force -ErrorAction SilentlyContinue)) {
@@ -1534,38 +1537,6 @@ function Get-RunWatchSpecs([string]$Lot, [string[]]$AdditionalProtectedRoots = [
         Register-Watch $specs $child.FullName $true
     }
 
-    $mainRoot = 'C:\dev\whisper'
-    if ((Get-FullPath $mainRoot) -ine (Get-FullPath $script:Repo)) {
-        Register-Watch $specs $mainRoot $false
-        foreach ($child in (Get-ChildItem -LiteralPath $mainRoot -Directory -Force)) {
-            if ($child.Name -in @('.git','target','.wt')) { continue }
-            Register-Watch $specs $child.FullName $true
-        }
-        $worktreesRoot = Join-Path $mainRoot '.wt'
-        if (Test-Path -LiteralPath $worktreesRoot -PathType Container) {
-            Register-Watch $specs $worktreesRoot $false
-            foreach ($child in (Get-ChildItem -LiteralPath $worktreesRoot -Directory -Force)) {
-                if ((Get-FullPath $child.FullName) -ieq (Get-FullPath $script:Repo)) { continue }
-                Register-Watch $specs $child.FullName $true
-            }
-        }
-        $mainTarget = Join-Path $mainRoot 'target'
-        if (Test-Path -LiteralPath $mainTarget -PathType Container) {
-            Register-Watch $specs $mainTarget $false
-            foreach ($child in (Get-ChildItem -LiteralPath $mainTarget -Directory -Force)) {
-                if ($child.Name -ieq 'parakeet-tests') { continue }
-                Register-Watch $specs $child.FullName $true
-            }
-            $testsRoot = Join-Path $mainTarget 'parakeet-tests'
-            if (Test-Path -LiteralPath $testsRoot -PathType Container) {
-                Register-Watch $specs $testsRoot $false
-                foreach ($child in (Get-ChildItem -LiteralPath $testsRoot -Directory -Force)) {
-                    # The main checkout's Cargo target is no longer an allowed write root.
-                    Register-Watch $specs $child.FullName $true
-                }
-            }
-        }
-    }
     $userTempRoot = Join-Path $env:LOCALAPPDATA 'Temp'
     if (-not (Test-Path -LiteralPath $userTempRoot -PathType Container)) { throw "Real user Temp is missing; native campaign watcher cannot classify it: $userTempRoot" }
     foreach ($path in @((Join-Path $env:USERPROFILE '.cargo'),$userTempRoot,(Join-Path $env:LOCALAPPDATA 'Whisper'))) {
@@ -3480,12 +3451,12 @@ function Invoke-SelfTests([object]$Registry, [string]$Lot) {
     New-Item -ItemType Directory -Path $manifestRoot -Force | Out-Null
     try {
         $manifestPath = Join-Path $manifestRoot 'valid.json'
-        $validManifest = [ordered]@{ schemaVersion=1; profile='PreparationNoRun'; inputs=@(); values=@{ cudaToolkitPath='C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9'; cudaToolkitVersionedPath='C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9'; libclangPath='C:/dev/whisper/.wt/r8/target/n2-native/toolchain/libclang.dll' } }
+        $validManifest = [ordered]@{ schemaVersion=1; profile='PreparationNoRun'; inputs=@(); values=@{ cudaToolkitPath='C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9'; cudaToolkitVersionedPath='C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9'; libclangPath='C:/dev/whisper/target/n2-native/toolchain/libclang.dll' } }
         $validManifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
         $validated = Get-ValuesDocument $manifestPath $prepareProfile
         if ($validated.values.cudaToolkitPath -ine 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9' -or $validated.values.cudaToolkitVersionedPath -ine 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9') { throw 'Approved CUDA tool paths were changed while validating their manifest.' }
         $invalidPath = Join-Path $manifestRoot 'invalid.json'
-        $invalidManifest = [ordered]@{ schemaVersion=1; profile='PreparationNoRun'; inputs=@(); values=@{ cudaToolkitPath='C:\Windows'; cudaToolkitVersionedPath='C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9'; libclangPath='C:/dev/whisper/.wt/r8/target/n2-native/toolchain/libclang.dll' } }
+        $invalidManifest = [ordered]@{ schemaVersion=1; profile='PreparationNoRun'; inputs=@(); values=@{ cudaToolkitPath='C:\Windows'; cudaToolkitVersionedPath='C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9'; libclangPath='C:/dev/whisper/target/n2-native/toolchain/libclang.dll' } }
         $invalidManifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $invalidPath -Encoding UTF8
         Test-Rejects 'unapproved tool directory in manifest' { Get-ValuesDocument $invalidPath $prepareProfile }
     } finally {
@@ -3617,7 +3588,7 @@ function Get-ProfileResult([object]$Profile, [object]$ValuesDoc, [string]$Lot, [
 function Assert-NativeBuildProfile([object]$Entry) {
     $variant = switch -CaseSensitive ([string]$Entry.id) { 'NativeDllCpu' { 'cpu' }; 'NativeDllGpu' { 'gpu' }; default { throw 'Unknown native DLL build profile.' } }
     $keys = @($Entry.PSObject.Properties.Name | Sort-Object) -join '|'
-    if ($keys -cne 'cache|id|outputs|script|timeoutSeconds|variant|workspace' -or $Entry.workspace -cne "C:/wb/native/$variant" -or $Entry.variant -cne $variant -or $Entry.script -cne 'ci/build-native.ps1' -or $Entry.cache -cne 'native/cache' -or $Entry.outputs -cne 'target/native-build' -or $Entry.timeoutSeconds -ne 3600) {
+    if ($keys -cne 'cache|id|outputs|script|timeoutSeconds|variant|workspace' -or $Entry.workspace -cne "C:/dev/whisper/local/wb/native/$variant" -or $Entry.variant -cne $variant -or $Entry.script -cne 'ci/build-native.ps1' -or $Entry.cache -cne 'native/cache' -or $Entry.outputs -cne 'target/native-build' -or $Entry.timeoutSeconds -ne 3600) {
         throw 'Native DLL build profile differs from its bounded contract.'
     }
 }
@@ -3688,8 +3659,8 @@ function Get-NativeProtectedRoots {
     @(
         (Join-Path $script:Repo '.git'),
         (Join-Path $env:LOCALAPPDATA 'Whisper'),
-        'C:\wb\preserved\poll-preserved',
-        'C:\wb\preserved\pile-preserved'
+        'C:\dev\whisper\local\wb\preserved\poll-preserved',
+        'C:\dev\whisper\local\wb\preserved\pile-preserved'
     )
 }
 
@@ -3790,8 +3761,9 @@ function Invoke-NativeBuildEntry {
     Assert-FreeSpace
     if ($Mode -eq 'Preflight' -or $DryRun) {
         if (-not $NativeBuildId) { throw 'Native DLL build identifier is required.' }
+        $workspace=Assert-NativeWorkspacePath $entry.workspace $entry.variant
         $null=New-NativeBuildProcessInfo $entry $NativeBuildId (Join-Path $script:Lot 'guard/preflight')
-        "NATIVE_BUILD_PREFLIGHT profile=$Profile cache=$cache outputs=$script:Lot childStarted=false"
+        "NATIVE_BUILD_PREFLIGHT profile=$Profile cache=$cache outputs=$script:Lot childStarted=false workspace=$workspace"
         return
     }
     New-Item -ItemType Directory -Path $script:Lot,$cache -Force | Out-Null

@@ -26,7 +26,7 @@ fn turbo_admission_rejects_injected_parakeet_catalog_and_command() {
         )
         .to_string_lossy()
         .into_owned();
-    let mut app = super::super::edition_admission::guarded_application_for_edition(
+    let mut app = super::super::guarded_application_for_edition(
         io,
         &model_root,
         historical,

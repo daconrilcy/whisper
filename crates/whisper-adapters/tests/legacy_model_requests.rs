@@ -8,7 +8,7 @@ use whisper_adapters::{
 use whisper_core::{
     domain::{ComputeChoice, Generation, JobConfig, JobId, LanguageChoice},
     model_catalog::ModelId,
-    ports::ImportRequest,
+    ports::{ImportQueueIntent, ImportRequest},
 };
 
 const KNOWN_TURBO: &str =
@@ -61,7 +61,9 @@ fn queued_legacy_turbo_path_is_resolved_in_memory_and_durable_record_is_unchange
     let destination = root().join("queue-process");
     let mut queue = QueueStore::open(&destination).unwrap();
     let original = request(KNOWN_TURBO.into(), Generation::first());
-    queue.enqueue(original.clone()).unwrap();
+    queue
+        .enqueue_with_intent(original.clone(), Some(ImportQueueIntent::Transcribe))
+        .unwrap();
 
     let executable = queue
         .resolve_queued_with_catalog(
@@ -89,7 +91,9 @@ fn unknown_queued_path_is_refused_with_an_explicit_diagnostic() {
     let destination = root().join("queue-unknown");
     let mut queue = QueueStore::open(&destination).unwrap();
     let unknown = request(r"C:\old\unrecognized.bin".into(), Generation::first());
-    queue.enqueue(unknown.clone()).unwrap();
+    queue
+        .enqueue_with_intent(unknown.clone(), Some(ImportQueueIntent::Transcribe))
+        .unwrap();
 
     let error = queue
         .resolve_queued_with_catalog(
@@ -112,7 +116,9 @@ fn explicit_resume_accepts_a_catalog_path_for_known_turbo_and_keeps_durable_path
     let destination = root().join("queue-resume");
     let mut queue = QueueStore::open(&destination).unwrap();
     let previous = request(KNOWN_TURBO.into(), Generation::first());
-    queue.enqueue(previous.clone()).unwrap();
+    queue
+        .enqueue_with_intent(previous.clone(), Some(ImportQueueIntent::Transcribe))
+        .unwrap();
     queue
         .set_status(
             previous.job_id,

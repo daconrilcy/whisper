@@ -4,8 +4,8 @@ mod presentation;
 pub use model::{
     CatalogInspectionNeed, CatalogInspectionReceiver, CatalogInspectionSender, DesktopApp,
     ModelPreferenceCommand, ModelPreferenceCommandReceiver, ModelPreferenceCommandSender,
-    ModelPreferenceEvent, ModelSelectionRuntime, PreferenceChannelError, SelectionWidgetState,
-    catalog_inspection_channel, catalog_inspection_channel_with_parakeet,
+    ModelPreferenceEvent, ModelRouteAvailability, ModelSelectionRuntime, PreferenceChannelError,
+    SelectionWidgetState, catalog_inspection_channel, catalog_inspection_channel_with_parakeet,
     model_preference_command_channel,
 };
 pub use presentation::{

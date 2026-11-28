@@ -1,22 +1,55 @@
 use super::{
-    ArchiveEntry, ArchiveQualificationKey, ArchiveStore, CompleteRecord, Digest, Generation,
-    ImportRequest, ImportVadWindowPayload, ImportVadWindowRecord, JobId, Path, PathBuf,
-    PendingRecord, PublicationIdentity, PublicationIntent, SegmentRecord, Sha256,
-    UnifiedArchiveResumeCheckpoint, WorkerSegment, assert_campaign_archive, fs, generation_path,
-    hex, is_registered_model, is_sha256, legacy_transcription_strategy, parse_job_id,
-    publication_index_path, publication_reservation_path, read_publication_index, read_segments,
+    ArchiveEntry, ArchiveQualificationKey, ArchiveStore, CompleteRecord, Generation, ImportRequest,
+    ImportVadWindowPayload, JobId, Path, PathBuf, PendingRecord, PublicationIdentity,
+    PublicationIntent, SegmentRecord, UnifiedArchiveResumeCheckpoint, WorkerSegment,
+    assert_campaign_archive, fs, generation_path, hex, is_registered_model, is_sha256,
+    legacy_transcription_strategy, parse_job_id, publication_index_path,
+    publication_reservation_path, read_publication_index, read_segments,
     validate_unified_resume_prefix, verify_artifact, visit_segments_read_only, write_new_synced,
     write_publication_intent,
 };
 
 mod live;
-use live::read_bounded_jsonl;
+mod resume_prefix;
+mod resume_slot;
+mod vad;
 pub use live::scan_live_recoveries;
 pub(super) use live::{
     live_current_generation, read_verified_live_manifest, reconcile_alias, scan_live,
+    scan_live_read_only,
 };
+use resume_prefix::{
+    copy_unified_resume_prefix, verify_previous_checkpoint, verify_resumed_prefix,
+};
+pub(crate) use resume_slot::ResumeGenerationEvidence;
+use resume_slot::{
+    ensure_resume_generation_slot, remove_new_reservation_without_generation,
+    verify_resume_generation as verify_resume_generation_slot,
+};
+use vad::read_import_vad_windows_mode;
 
 impl ArchiveStore {
+    pub(crate) fn verify_resume_preflight(
+        previous: &ImportRequest,
+        request: &ImportRequest,
+    ) -> Result<(), String> {
+        match verify_resume_generation_slot(Path::new(&request.destination), request)? {
+            ResumeGenerationEvidence::Absent => verify_previous_checkpoint(previous),
+            ResumeGenerationEvidence::Attested => verify_resumed_prefix(previous, request, false),
+        }
+    }
+
+    pub(crate) fn verify_resume_generation(
+        previous: &ImportRequest,
+        request: &ImportRequest,
+    ) -> Result<ResumeGenerationEvidence, String> {
+        let evidence = verify_resume_generation_slot(Path::new(&request.destination), request)?;
+        if evidence == ResumeGenerationEvidence::Attested {
+            verify_resumed_prefix(previous, request, true)?;
+        }
+        Ok(evidence)
+    }
+
     /// Starts the next generation by copying only the previously confirmed prefix.
     pub fn resume_from(
         &mut self,
@@ -225,10 +258,39 @@ impl ArchiveStore {
                 "StorageCorrupt: confirmed resume prefix is not a valid ordered checkpoint".into(),
             );
         }
+        let segmented_identity = if bounded_resume && Self::is_segmented_capture_source(previous)? {
+            let source_sha = previous.source_sha256.ok_or_else(|| {
+                "SourceChanged: segmented resume stream identity is absent".to_owned()
+            })?;
+            let source_samples = pending.source_samples;
+            Some((source_sha, source_samples))
+        } else {
+            None
+        };
+        if let Some((sha, samples)) = segmented_identity {
+            Self::verify_segmented_capture_files(
+                Path::new(&previous.source_path),
+                &hex(&sha),
+                samples,
+            )?;
+        }
         let destination = PathBuf::from(&previous.destination);
         let _publication_lock = Self::lock_publications(&destination)?;
+        ensure_resume_generation_slot(&destination, previous, &request)?;
+        let next_reservation =
+            publication_reservation_path(&destination, request.job_id, request.generation);
+        let next_reservation_preexisted = match fs::symlink_metadata(&next_reservation) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                return Err(format!(
+                    "StorageUnavailable: inspect resumed publication reservation: {error}"
+                ));
+            }
+        };
         let previous_reservation =
             publication_reservation_path(&destination, previous.job_id, previous.generation);
+        let mut previous_reservation_to_remove = None;
         if previous_reservation.is_file() {
             let mut intent: PublicationIntent = serde_json::from_slice(
                 &fs::read(&previous_reservation)
@@ -267,23 +329,50 @@ impl ArchiveStore {
                     request.generation.get()
                 )
             };
-            let next_reservation =
-                publication_reservation_path(&destination, request.job_id, request.generation);
-            write_publication_intent(&destination, &request, &intent)?;
+            if let Err(error) = write_publication_intent(&destination, &request, &intent) {
+                let rollback = remove_new_reservation_without_generation(
+                    &destination,
+                    &request,
+                    next_reservation_preexisted,
+                );
+                return Err(match rollback {
+                    Ok(()) => error,
+                    Err(rollback_error) => format!("{error}; {rollback_error}"),
+                });
+            }
             if previous_reservation != next_reservation {
-                fs::remove_file(&previous_reservation).map_err(|error| {
-                    format!("StorageUnavailable: settle previous publication reservation: {error}")
-                })?;
+                previous_reservation_to_remove = Some(previous_reservation);
             }
         }
-        let prepared = self.prepare_inner_with_publication_lock(
+        let cleanup_request = request.clone();
+        let prepared = match self.prepare_inner_with_segmented_identity_and_publication_lock(
             request,
             executable_model_path,
             qualification,
-            Some(&destination),
-        )?;
+            segmented_identity,
+            &destination,
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let rollback = remove_new_reservation_without_generation(
+                    &destination,
+                    &cleanup_request,
+                    next_reservation_preexisted,
+                );
+                return Err(match rollback {
+                    Ok(()) => error,
+                    Err(rollback_error) => format!("{error}; {rollback_error}"),
+                });
+            }
+        };
+        if let Some(previous_reservation) = previous_reservation_to_remove {
+            fs::remove_file(previous_reservation).map_err(|error| {
+                format!("StorageUnavailable: settle previous publication reservation: {error}")
+            })?;
+        }
         if let Some(checkpoint) = &resume_checkpoint {
-            self.copy_unified_resume_prefix(
+            copy_unified_resume_prefix(
+                self,
                 &prepared,
                 &previous_dir.join("segments.jsonl"),
                 checkpoint.pipeline.confirmed_segments,
@@ -342,47 +431,19 @@ impl ArchiveStore {
         Ok(())
     }
 
-    fn copy_unified_resume_prefix(
-        &mut self,
-        request: &ImportRequest,
-        source_journal: &Path,
-        confirmed_segments: u64,
-    ) -> Result<(), String> {
-        let mut copied = 0_u64;
-        visit_segments_read_only(source_journal, |index, record| {
-            let sequence = u64::try_from(index)
-                .ok()
-                .and_then(|value| value.checked_add(1))
-                .ok_or_else(|| "StorageCorrupt: resume sequence overflow".to_owned())?;
-            if sequence > confirmed_segments {
-                return Ok(());
-            }
-            if record.sequence != sequence {
-                return Err("StorageCorrupt: resumed prefix sequence changed".into());
-            }
-            self.persist_segment(&WorkerSegment {
-                job_id: request.job_id,
-                generation: request.generation,
-                instance_id: 0,
-                segment_id: whisper_core::SegmentId(sequence),
-                range: record.range,
-                text: record.text,
-            })?;
-            copied = sequence;
-            Ok(())
-        })?;
-        if copied != confirmed_segments {
-            return Err("StorageCorrupt: confirmed resume prefix is incomplete".into());
-        }
-        Ok(())
-    }
-
     pub fn scan(root: &Path) -> Result<Vec<ArchiveEntry>, String> {
-        Self::scan_publications(root)
+        Self::scan_publications(root, true)
     }
 
-    fn scan_publications(root: &Path) -> Result<Vec<ArchiveEntry>, String> {
-        let mut entries = Self::scan_raw(root)?;
+    pub(crate) fn scan_read_only(root: &Path) -> Result<Vec<ArchiveEntry>, String> {
+        Self::scan_publications(root, false)
+    }
+
+    fn scan_publications(
+        root: &Path,
+        repair_live_aliases: bool,
+    ) -> Result<Vec<ArchiveEntry>, String> {
+        let mut entries = Self::scan_raw_with_alias_policy(root, repair_live_aliases)?;
         let index_path = publication_index_path(root);
         let index = if index_path.exists() {
             Some(read_publication_index(root)?)
@@ -427,6 +488,13 @@ impl ArchiveStore {
     }
 
     pub(super) fn scan_raw(root: &Path) -> Result<Vec<ArchiveEntry>, String> {
+        Self::scan_raw_with_alias_policy(root, true)
+    }
+
+    fn scan_raw_with_alias_policy(
+        root: &Path,
+        repair_live_aliases: bool,
+    ) -> Result<Vec<ArchiveEntry>, String> {
         assert_campaign_archive(root)?;
         let mut entries = Vec::new();
         let base = root.join("transcriptions");
@@ -472,7 +540,12 @@ impl ArchiveStore {
                 let dir = generation.path();
                 let job_id = parse_job_id(&job.file_name().to_string_lossy()).unwrap_or(JobId(0));
                 if generation.file_name() == "live" {
-                    match scan_live(&dir, job_id) {
+                    let live_scan = if repair_live_aliases {
+                        scan_live(&dir, job_id)
+                    } else {
+                        scan_live_read_only(&dir, job_id)
+                    };
+                    match live_scan {
                         Ok(live_entries) => entries.extend(live_entries),
                         Err(error) => entries.push(corrupt_entry(job_id, "live", error)),
                     }
@@ -482,6 +555,7 @@ impl ArchiveStore {
                     &dir,
                     &job.file_name().to_string_lossy(),
                     &generation.file_name().to_string_lossy(),
+                    !repair_live_aliases,
                 ) {
                     Ok(Some(entry)) => entries.push(entry),
                     Ok(None) => continue,
@@ -502,6 +576,7 @@ pub(super) fn scan_generation(
     dir: &Path,
     job_folder: &str,
     generation_folder: &str,
+    read_only: bool,
 ) -> Result<Option<ArchiveEntry>, String> {
     let expected_job = parse_job_id(job_folder)
         .filter(|id| format!("{:032x}", id.0) == job_folder)
@@ -524,7 +599,7 @@ pub(super) fn scan_generation(
             serde_json::from_slice(&fs::read(dir.join("pending.json")).map_err(|e| e.to_string())?)
                 .map_err(|e| format!("StorageCorrupt: pending: {e}"))?;
         validate_pending(&pending, expected_job, expected_generation)?;
-        let _ = read_import_vad_windows(dir, &pending)?;
+        let _ = read_import_vad_windows_mode(dir, &pending, read_only)?;
         if manifest.version != 1
             || manifest.job_id != expected_job
             || manifest.job_id != pending.job_id
@@ -543,7 +618,7 @@ pub(super) fn scan_generation(
         }
         verify_artifact(dir, &manifest.text)?;
         verify_artifact(dir, &manifest.srt)?;
-        let records = read_segments(&dir.join("segments.jsonl"))?;
+        let records = scan_segment_records(&dir.join("segments.jsonl"), read_only)?;
         if records.len() as u64 != manifest.segments
             || records.iter().enumerate().any(|(index, record)| {
                 record.sequence != index as u64 + 1
@@ -572,6 +647,8 @@ pub(super) fn scan_generation(
             generation: pending.generation,
             complete: true,
             source_sha256: pending.source_sha256,
+            source_path: Some(pending.source_path),
+            text_path: Some(dir.join("transcript.txt").to_string_lossy().into_owned()),
             diagnostic: None,
             export_basename: None,
             publication_recovery: false,
@@ -583,12 +660,14 @@ pub(super) fn scan_generation(
             serde_json::from_slice(&fs::read(dir.join("pending.json")).map_err(|e| e.to_string())?)
                 .map_err(|e| format!("StorageCorrupt: pending: {e}"))?;
         validate_pending(&pending, expected_job, expected_generation)?;
-        let _ = read_import_vad_windows(dir, &pending)?;
+        let _ = read_import_vad_windows_mode(dir, &pending, read_only)?;
         return Ok(Some(ArchiveEntry {
             job_id: pending.job_id,
             generation: pending.generation,
             complete: false,
             source_sha256: pending.source_sha256,
+            source_path: Some(pending.source_path),
+            text_path: None,
             diagnostic: None,
             export_basename: None,
             publication_recovery: false,
@@ -654,64 +733,19 @@ pub(super) fn read_import_vad_windows(
     directory: &Path,
     pending: &PendingRecord,
 ) -> Result<Vec<ImportVadWindowPayload>, String> {
-    let Some(qualification) = pending
-        .qualification
-        .as_ref()
-        .filter(|key| key.is_parakeet_vad_test())
-    else {
-        if directory.join("vad-windows.jsonl").exists() {
-            return Err("StorageCorrupt: VAD checkpoint exists without an import-vad key".into());
-        }
-        return Ok(Vec::new());
-    };
-    let path = directory.join("vad-windows.jsonl");
-    if !path.exists() {
-        return Ok(Vec::new());
+    read_import_vad_windows_mode(directory, pending, false)
+}
+
+fn scan_segment_records(path: &Path, read_only: bool) -> Result<Vec<SegmentRecord>, String> {
+    if !read_only {
+        return read_segments(path);
     }
-    let entries = read_bounded_jsonl::<ImportVadWindowRecord>(&path)?;
-    let segments = read_segments(&directory.join("segments.jsonl"))?;
-    let mut output = Vec::with_capacity(entries.len());
-    let mut previous_end = 0_u64;
-    let mut previous_segment_sequence = 0_u64;
-    for (index, entry) in entries.into_iter().enumerate() {
-        let canonical = serde_json::to_vec(&entry.payload).map_err(|error| error.to_string())?;
-        let expected_hash = format!("{:x}", Sha256::digest(canonical));
-        let payload = entry.payload;
-        if entry.sha256 != expected_hash
-            || payload.version != 1
-            || payload.job_id != pending.job_id
-            || payload.generation != pending.generation
-            || payload.sequence != index as u64 + 1
-            || payload.central_start_sample != previous_end
-            || payload.central_start_sample >= payload.central_end_sample
-            || payload.central_end_sample > pending.source_samples
-            || payload.native_start_sample > payload.central_start_sample
-            || payload.native_end_sample < payload.central_end_sample
-            || payload.native_end_sample - payload.native_start_sample
-                > whisper_core::parakeet_windows::MAX_NATIVE_SAMPLES
-            || payload.last_segment_sequence < previous_segment_sequence
-            || payload.last_segment_sequence > segments.len() as u64
-            || payload.qualification != *qualification
-        {
-            return Err("StorageCorrupt: import-vad checkpoint identity/range is invalid".into());
-        }
-        let owned_segments = segments
-            .get(previous_segment_sequence as usize..payload.last_segment_sequence as usize)
-            .ok_or_else(|| {
-                "StorageCorrupt: VAD window references missing transcript segments".to_owned()
-            })?;
-        if owned_segments.iter().any(|segment| {
-            let center = segment.range.start_sample
-                + (segment.range.end_sample - segment.range.start_sample) / 2;
-            center < payload.central_start_sample || center >= payload.central_end_sample
-        }) {
-            return Err("StorageCorrupt: transcript segment belongs to another VAD window".into());
-        }
-        previous_end = payload.central_end_sample;
-        previous_segment_sequence = payload.last_segment_sequence;
-        output.push(payload);
-    }
-    Ok(output)
+    let mut records = Vec::new();
+    visit_segments_read_only(path, |_, record| {
+        records.push(record);
+        Ok(())
+    })?;
+    Ok(records)
 }
 
 pub(super) fn initialize_pending(directory: &Path, pending: &PendingRecord) -> Result<u64, String> {
@@ -743,6 +777,8 @@ fn corrupt_entry(job_id: JobId, location: &str, error: String) -> ArchiveEntry {
         generation: Generation::first(),
         complete: false,
         source_sha256: String::new(),
+        source_path: None,
+        text_path: None,
         diagnostic: Some(format!("StorageCorrupt: {location}: {error}")),
         export_basename: None,
         publication_recovery: false,

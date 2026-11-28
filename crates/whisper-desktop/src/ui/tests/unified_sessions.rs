@@ -14,7 +14,7 @@ fn desktop_parakeet_handlers_select_unified_routes_only_for_enabled_candidate() 
     let candidate_commands = candidate.0.borrow();
     assert!(matches!(
         candidate_commands.first(),
-        Some(AppCommand::EnqueueImport { request })
+        Some(AppCommand::StartImport { request })
             if request.strategy
                 == whisper_core::parakeet_session::TranscriptionStrategy::BoundedWindowsV1
     ));
@@ -53,7 +53,7 @@ fn desktop_parakeet_handlers_select_unified_routes_only_for_enabled_candidate() 
     let historical_commands = historical.0.borrow();
     assert!(matches!(
         historical_commands.first(),
-        Some(AppCommand::EnqueueImport { request })
+        Some(AppCommand::StartImport { request })
             if request.strategy
                 == whisper_core::parakeet_session::TranscriptionStrategy::LegacyV1
     ));
@@ -71,7 +71,7 @@ fn desktop_parakeet_handlers_select_unified_routes_only_for_enabled_candidate() 
     let turbo_commands = turbo.0.borrow();
     assert!(matches!(
         turbo_commands.first(),
-        Some(AppCommand::EnqueueImport { request })
+        Some(AppCommand::StartImport { request })
             if request.strategy
                 == whisper_core::parakeet_session::TranscriptionStrategy::LegacyV1
     ));
@@ -130,8 +130,11 @@ fn unified_finalizing_capture_keeps_live_button_available_for_second_capture_onl
     let context = egui::Context::default();
 
     run_ui_frame(&context, &mut app, Vec::new());
-    assert_eq!(app.live_start_button_enabled, Some(true));
-    let start_button = app.live_start_button_rect.expect("live button rendered");
+    assert_eq!(app.test_ui.live_start_button_enabled, Some(true));
+    let start_button = app
+        .test_ui
+        .live_start_button_rect
+        .expect("live button rendered");
     click_ui_button(&context, &mut app, start_button.center());
     assert_eq!(
         application
@@ -144,21 +147,30 @@ fn unified_finalizing_capture_keeps_live_button_available_for_second_capture_onl
         "the rendered control admits B while A finalizes"
     );
     assert_eq!(app.view.unified_parakeet_sessions.len(), 2);
-    assert!(
-        app.view
-            .unified_parakeet_sessions
-            .iter()
-            .any(|session| { session.microphone_capture && session.phase == Phase::Capturing })
-    );
+    let session_b = app
+        .view
+        .unified_parakeet_sessions
+        .iter()
+        .find(|session| session.microphone_capture && session.phase == Phase::Capturing)
+        .expect("B remains the current microphone capture");
+    let identity_b = (session_b.job_id, session_b.generation);
 
     run_ui_frame(&context, &mut app, Vec::new());
     assert_eq!(
-        app.live_start_button_enabled,
-        Some(false),
-        "the rendered control refuses a third admission while B is open"
+        app.test_ui.live_start_button_enabled,
+        Some(true),
+        "the primary CTA remains enabled to stop B"
     );
-    let third_button = app.live_start_button_rect.expect("live button rendered");
-    click_ui_button(&context, &mut app, third_button.center());
+    let stop_b = app
+        .test_ui
+        .live_start_button_rect
+        .expect("primary stop button rendered");
+    click_ui_button(&context, &mut app, stop_b.center());
+    assert!(matches!(
+        application.commands.borrow().last(),
+        Some(AppCommand::StopUnifiedLive { job_id, generation })
+            if (*job_id, *generation) == identity_b
+    ));
     assert_eq!(
         application
             .commands
@@ -167,7 +179,7 @@ fn unified_finalizing_capture_keeps_live_button_available_for_second_capture_onl
             .filter(|command| matches!(command, AppCommand::StartUnifiedLiveConfigured { .. }))
             .count(),
         1,
-        "a disabled third-start control does not submit another capture"
+        "the stop action does not submit a third capture"
     );
 }
 
@@ -222,7 +234,7 @@ fn unified_capture_gain_slider_targets_the_current_source_and_revision() {
     let context = egui::Context::default();
 
     run_ui_frame(&context, &mut app, Vec::new());
-    assert_eq!(app.microphone_gain_slider_enabled, Some(true));
+    assert_eq!(app.test_ui.microphone_gain_slider_enabled, Some(true));
     app.set_microphone_gain(9);
     assert!(matches!(
         application.commands.borrow().last(),
@@ -391,6 +403,7 @@ fn complete_turbo_capture_and_start_unified_parakeet(
     generation: Generation,
 ) {
     let stop = app
+        .test_ui
         .live_stop_button_rect
         .expect("active Turbo stop rendered")
         .center();
@@ -412,7 +425,7 @@ fn complete_turbo_capture_and_start_unified_parakeet(
     *application.view.borrow_mut() = draining;
     run_ui_frame(context, app, Vec::new());
     assert_eq!(
-        app.live_start_button_enabled,
+        app.test_ui.live_start_button_enabled,
         Some(false),
         "Turbo drain blocks admission"
     );
@@ -443,14 +456,14 @@ fn complete_turbo_capture_and_start_unified_parakeet(
     app.selection.manual_language = Some("fr".into());
     run_ui_frame(context, app, Vec::new());
     assert_eq!(
-        app.live_start_button_enabled,
+        app.test_ui.live_start_button_enabled,
         Some(false),
         "Parakeet requires automatic language"
     );
     app.selection.manual_language = None;
     run_ui_frame(context, app, Vec::new());
-    assert_eq!(app.live_start_button_enabled, Some(true));
-    let start = app.live_start_button_rect.unwrap().center();
+    assert_eq!(app.test_ui.live_start_button_enabled, Some(true));
+    let start = app.test_ui.live_start_button_rect.unwrap().center();
     click_ui_button(context, app, start);
     assert!(
         application
@@ -486,8 +499,8 @@ fn turbo_completed_capture_allows_unified_parakeet_button_and_dispatch() {
     app.selection.model = Some(ModelId::WhisperLargeV3Turbo);
     let context = egui::Context::default();
     run_ui_frame(&context, &mut app, Vec::new());
-    assert_eq!(app.live_start_button_enabled, Some(true));
-    let start = app.live_start_button_rect.unwrap().center();
+    assert_eq!(app.test_ui.live_start_button_enabled, Some(true));
+    let start = app.test_ui.live_start_button_rect.unwrap().center();
     click_ui_button(&context, &mut app, start);
     let direct = application
         .commands

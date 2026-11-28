@@ -618,6 +618,60 @@ fn interrupted_empty_reservation_is_not_reused_after_restart() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(windows)]
+#[test]
+fn retire_after_restart_matches_the_canonical_destination_and_releases_capacity() {
+    let root = root();
+    let registry_root = registry(&root);
+    let destination_a = root.join("destination-a");
+    let destination_b = root.join("destination-b");
+    let destination_c = root.join("destination-c");
+    for destination in [&destination_a, &destination_b, &destination_c] {
+        fs::create_dir_all(destination).unwrap();
+    }
+    let source_a = root.join("a.wav");
+    let source_b = root.join("b.wav");
+    let source_c = root.join("c.wav");
+    for source in [&source_a, &source_b, &source_c] {
+        wav(source, 8_000);
+    }
+    let binding_a =
+        SourceBinding::acquire(&request(&destination_a, &source_a, 64), &registry_root).unwrap();
+    let snapshot_a = binding_a.snapshot_path().to_path_buf();
+    drop(binding_a);
+    let binding_b =
+        SourceBinding::acquire(&request(&destination_b, &source_b, 65), &registry_root).unwrap();
+    drop(binding_b);
+    assert!(matches!(
+        SourceBinding::acquire(&request(&destination_c, &source_c, 66), &registry_root),
+        Err(error) if error.contains("SourceSnapshotCapacity")
+    ));
+
+    SourceBinding::retire_for_identity(
+        &registry_root,
+        &destination_a,
+        JobId(64),
+        Generation::first(),
+    )
+    .unwrap();
+
+    assert!(!snapshot_a.exists());
+    let binding_c =
+        SourceBinding::acquire(&request(&destination_c, &source_c, 66), &registry_root).unwrap();
+    assert_eq!(binding_c.source_samples(), 8_000);
+    binding_c.retire().unwrap();
+    let binding_b = SourceBinding::reopen_for_identity(
+        &registry_root,
+        &destination_b,
+        JobId(65),
+        Generation::first(),
+    )
+    .unwrap()
+    .expect("unrelated retained binding remains available");
+    binding_b.retire().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn malformed_global_registry_fails_closed() {
     let root = root();

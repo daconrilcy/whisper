@@ -418,7 +418,12 @@ fn native_gpu_resume_persist_checkpoint(
         .expect("checkpoint the covered audio prefix in the old document");
     drop(previous_document);
     let mut queue = crate::queue_store::QueueStore::open(&previous.destination).unwrap();
-    queue.enqueue(previous.clone()).unwrap();
+    queue
+        .enqueue_with_intent(
+            previous.clone(),
+            Some(whisper_core::ports::ImportQueueIntent::Transcribe),
+        )
+        .unwrap();
     queue
         .set_status(
             job_id,

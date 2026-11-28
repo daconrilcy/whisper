@@ -260,3 +260,311 @@ fn archive_characterization_second_external_resolution_preserves_committed_publi
         b"manifest.json\n"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn archive_characterization_partial_rtc_cleanup_survives_two_replacements_and_preserves_siblings() {
+    PartialRtcCleanupFixture::new().reconcile_then_reserve_next_import();
+}
+
+#[cfg(windows)]
+struct PartialRtcCleanupFixture {
+    root: PathBuf,
+    index: PublicationIndex,
+    plans: [CleanupPlan; 2],
+    preserved: [PathBuf; 2],
+    missing_manifests: [PathBuf; 2],
+    request: ImportRequest,
+}
+
+#[cfg(windows)]
+impl PartialRtcCleanupFixture {
+    fn new() -> Self {
+        let root = archive_characterization_root("rtc-partial-chain");
+        let destination = root.canonicalize().unwrap().to_string_lossy().into_owned();
+        let generation = Generation::first();
+        let source_sha256 = hex(&[0x53; 32]);
+        let old = partial_rtc_treatment(&root, JobId(0x5310), generation, &source_sha256, true);
+        let middle = partial_rtc_treatment(&root, JobId(0x5311), generation, &source_sha256, true);
+        let current =
+            partial_rtc_treatment(&root, JobId(0x5312), generation, &source_sha256, false);
+        let index = partial_rtc_index(&old, &middle, &current, &source_sha256);
+        write_publication_index(&root, &index).unwrap();
+        let plans = [
+            partial_rtc_plan(
+                &root,
+                &destination,
+                &source_sha256,
+                "rtc-a-to-b",
+                &old,
+                &middle,
+            ),
+            partial_rtc_plan(
+                &root,
+                &destination,
+                &source_sha256,
+                "rtc-b-to-c",
+                &middle,
+                &current,
+            ),
+        ];
+        let request = partial_rtc_next_import(&root, destination, generation);
+        Self {
+            root,
+            index,
+            plans,
+            preserved: [old.preserved, middle.preserved],
+            missing_manifests: [old.manifest_path, middle.manifest_path],
+            request,
+        }
+    }
+
+    fn reconcile_then_reserve_next_import(self) {
+        let error = reconcile_replaced_exports(&self.root, &self.index).unwrap_err();
+        assert!(error.starts_with("StorageCorrupt: replaced export manifest is unavailable:"));
+        write_partial_rtc_plans(&self.root, &self.plans);
+        reconcile_replaced_exports(&self.root, &self.index).unwrap();
+        assert_preserved_rtc_files(&self.preserved, &self.missing_manifests);
+        ArchiveStore::reserve_new_import(&self.root, &self.request, &hex(&[0x54; 32])).unwrap();
+        assert!(
+            publication_reservation_path(&self.root, self.request.job_id, self.request.generation,)
+                .exists()
+        );
+    }
+}
+
+#[cfg(windows)]
+struct PartialRtcTreatment {
+    job_id: JobId,
+    generation: Generation,
+    directory: PathBuf,
+    directory_identity: CleanupObjectIdentity,
+    transcriptions_identity: CleanupObjectIdentity,
+    parent_directory: PathBuf,
+    parent_identity: CleanupObjectIdentity,
+    manifest_path: PathBuf,
+    manifest_proof: CleanupObject,
+    preserved: PathBuf,
+}
+
+#[cfg(windows)]
+fn partial_rtc_treatment(
+    root: &Path,
+    job_id: JobId,
+    generation: Generation,
+    source_sha256: &str,
+    remove_manifest: bool,
+) -> PartialRtcTreatment {
+    let directory = generation_path(root, job_id, generation);
+    fs::create_dir_all(&directory).unwrap();
+    let parent_directory = directory.parent().unwrap().to_path_buf();
+    fs::create_dir(parent_directory.join("2")).unwrap();
+    let manifest_path = directory.join("manifest.json");
+    let manifest = partial_rtc_manifest(job_id, generation, source_sha256);
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let manifest_proof = capture_partial_rtc_file(root, &manifest_path, false);
+    let preserved = directory.join("export.txt.pending");
+    if remove_manifest {
+        fs::remove_file(&manifest_path).unwrap();
+        fs::write(&preserved, b"unowned bytes remain untouched").unwrap();
+    }
+    PartialRtcTreatment {
+        job_id,
+        generation,
+        directory_identity: partial_rtc_directory_identity(&directory),
+        transcriptions_identity: partial_rtc_directory_identity(&root.join("transcriptions")),
+        parent_identity: partial_rtc_directory_identity(&parent_directory),
+        directory,
+        parent_directory,
+        manifest_path,
+        manifest_proof,
+        preserved,
+    }
+}
+
+#[cfg(windows)]
+fn partial_rtc_manifest(
+    job_id: JobId,
+    generation: Generation,
+    source_sha256: &str,
+) -> CompleteRecord {
+    CompleteRecord {
+        version: 1,
+        job_id,
+        generation,
+        source_sha256: source_sha256.into(),
+        segments: 0,
+        text: ArtifactRecord {
+            path: "transcript.txt".into(),
+            sha256: "00".repeat(32),
+            bytes: 0,
+        },
+        srt: ArtifactRecord {
+            path: "transcript.srt".into(),
+            sha256: "00".repeat(32),
+            bytes: 0,
+        },
+    }
+}
+
+#[cfg(windows)]
+fn capture_partial_rtc_file(root: &Path, path: &Path, removed: bool) -> CleanupObject {
+    let identity = crate::windows_file_identity::inspect(path, false).unwrap();
+    let bytes = fs::read(path).unwrap();
+    CleanupObject {
+        relative_path: cleanup::relative_to_root(root, path).unwrap(),
+        identity: CleanupObjectIdentity {
+            volume_serial: identity.volume_serial,
+            file_id: identity.file_id,
+            is_directory: false,
+        },
+        sha256: Some(hex(&Sha256::digest(bytes))),
+        owned: true,
+        removal_intent: false,
+        removed,
+        error: None,
+    }
+}
+
+#[cfg(windows)]
+fn partial_rtc_directory_identity(path: &Path) -> CleanupObjectIdentity {
+    let identity = crate::windows_file_identity::inspect(path, true).unwrap();
+    CleanupObjectIdentity {
+        volume_serial: identity.volume_serial,
+        file_id: identity.file_id,
+        is_directory: true,
+    }
+}
+
+#[cfg(windows)]
+fn partial_rtc_index(
+    old: &PartialRtcTreatment,
+    middle: &PartialRtcTreatment,
+    current: &PartialRtcTreatment,
+    source_sha256: &str,
+) -> PublicationIndex {
+    let record = |treatment: &PartialRtcTreatment, active, success_ordinal| PublicationRecord {
+        job_id: treatment.job_id,
+        generation: treatment.generation,
+        source_sha256: source_sha256.into(),
+        export_basename: Some(format!("export-{}", treatment.job_id.0)),
+        active,
+        success_ordinal: Some(success_ordinal),
+    };
+    PublicationIndex {
+        version: 1,
+        records: vec![
+            record(old, false, 1),
+            record(middle, false, 2),
+            record(current, true, 3),
+        ],
+    }
+}
+
+#[cfg(windows)]
+fn partial_rtc_plan(
+    root: &Path,
+    destination: &str,
+    source_sha256: &str,
+    cleanup_id: &str,
+    old: &PartialRtcTreatment,
+    successor: &PartialRtcTreatment,
+) -> CleanupPlan {
+    let mut removed_manifest = old.manifest_proof.clone();
+    removed_manifest.removed = true;
+    CleanupPlan {
+        version: 1,
+        cleanup_id: cleanup_id.into(),
+        destination: destination.into(),
+        source_path: "source.wav".into(),
+        source_sha256: source_sha256.into(),
+        successor: TreatmentIdentity {
+            destination: destination.into(),
+            job_id: successor.job_id,
+            generation: successor.generation,
+        },
+        successor_directory: successor.directory_identity.clone(),
+        successor_files: vec![successor.manifest_proof.clone()],
+        successor_index: None,
+        published: true,
+        targets: vec![CleanupTarget {
+            treatment: TreatmentIdentity {
+                destination: destination.into(),
+                job_id: old.job_id,
+                generation: old.generation,
+            },
+            source_sha256: source_sha256.into(),
+            ancestors: vec![
+                CleanupAncestor {
+                    relative_path: cleanup::relative_to_root(root, &root.join("transcriptions"))
+                        .unwrap(),
+                    identity: old.transcriptions_identity.clone(),
+                },
+                CleanupAncestor {
+                    relative_path: cleanup::relative_to_root(root, &old.parent_directory).unwrap(),
+                    identity: old.parent_identity.clone(),
+                },
+            ],
+            objects: vec![
+                CleanupObject {
+                    relative_path: cleanup::relative_to_root(root, &old.directory).unwrap(),
+                    identity: old.directory_identity.clone(),
+                    sha256: None,
+                    owned: true,
+                    removal_intent: false,
+                    removed: false,
+                    error: Some("directory not empty".into()),
+                },
+                removed_manifest,
+            ],
+            container: None,
+        }],
+        last_error: Some("directory not empty".into()),
+    }
+}
+
+#[cfg(windows)]
+fn write_partial_rtc_plans(root: &Path, plans: &[CleanupPlan; 2]) {
+    let directory = cleanup_plans_path(root);
+    fs::create_dir_all(&directory).unwrap();
+    for plan in plans {
+        fs::write(
+            cleanup_plan_path(root, &plan.cleanup_id),
+            serde_json::to_vec(plan).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+#[cfg(windows)]
+fn partial_rtc_next_import(
+    root: &Path,
+    destination: String,
+    generation: Generation,
+) -> ImportRequest {
+    ImportRequest {
+        strategy: whisper_core::parakeet_session::TranscriptionStrategy::LegacyV1,
+        job_id: JobId(0x5313),
+        generation,
+        source_path: root.join("next.wav").to_string_lossy().into_owned(),
+        source_sha256: Some([0x54; 32]),
+        source_samples: Some(160),
+        model_path: "model.bin".into(),
+        model_sha256: [0x55; 32],
+        destination,
+        config: whisper_core::domain::JobConfig {
+            language: whisper_core::domain::LanguageChoice::Automatic,
+            compute: whisper_core::domain::ComputeChoice::Auto,
+        },
+    }
+}
+
+#[cfg(windows)]
+fn assert_preserved_rtc_files(preserved: &[PathBuf; 2], manifests: &[PathBuf; 2]) {
+    for path in preserved {
+        assert_eq!(fs::read(path).unwrap(), b"unowned bytes remain untouched");
+    }
+    for path in manifests {
+        assert!(!path.exists());
+    }
+}

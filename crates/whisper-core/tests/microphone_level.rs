@@ -33,8 +33,8 @@ fn spectrum_context_binds_source_and_rejects_stale_foreign_and_future_updates() 
         gain_last_revision: 0,
         mixed_gain: false,
         dropped_updates: 0,
-        pre_gain: vec![SpectrumBin::Silence; 1025],
-        post_gain_limiter: vec![SpectrumBin::Silence; 1025],
+        pre_gain: vec![SpectrumBin::Silence; 64],
+        post_gain_limiter: vec![SpectrumBin::Silence; 64],
     };
     assert_eq!(
         context.accept_spectrum_update(&MicrophoneSpectrumUpdate::Available(spectrum.clone()), 601),
@@ -109,8 +109,8 @@ fn retry_barrier_rejects_same_owner_spectrum_acquired_before_cpu_retry() {
         gain_last_revision: 0,
         mixed_gain: false,
         dropped_updates: 0,
-        pre_gain: vec![SpectrumBin::Silence; 1025],
-        post_gain_limiter: vec![SpectrumBin::Silence; 1025],
+        pre_gain: vec![SpectrumBin::Silence; 64],
+        post_gain_limiter: vec![SpectrumBin::Silence; 64],
     };
     assert_eq!(
         context.accept_spectrum_update(&MicrophoneSpectrumUpdate::Available(old.clone()), now,),

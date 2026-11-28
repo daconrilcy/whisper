@@ -13,8 +13,8 @@ Set-StrictMode -Version Latest
 
 $script:ExpectedLot = 'target/parakeet-tests/msix-cpu-prototype-20261122'
 $script:PackagePublisher = 'CN=WhisperTurbo MSIX CPU Prototype'
-$script:P7Zip = 'C:\wt\distcpu-l2-reprise\deliverables\distribution-duale-p7-20261122\cpu\WhisperTurbo-Dual-CPU.zip'
-$script:P7Manifest = 'C:\wt\distcpu-l2-reprise\deliverables\distribution-duale-p7-20261122\cpu\WhisperTurbo-Dual-CPU.manifest.json'
+$script:P7Zip = 'C:\dev\whisper\local\wt\distcpu-l2-reprise\deliverables\distribution-duale-p7-20261122\cpu\WhisperTurbo-Dual-CPU.zip'
+$script:P7Manifest = 'C:\dev\whisper\local\wt\distcpu-l2-reprise\deliverables\distribution-duale-p7-20261122\cpu\WhisperTurbo-Dual-CPU.manifest.json'
 $script:P7ZipSha256 = 'b3231dbc6e05fa10495a0ef23e96e2e3cf18c4be96e8c8add3d4f0ff7a1b72db'
 $script:P7ManifestSha256 = '81692e3080775e0b10636aded3a6951d67723f03362d70139625f44306d1a305'
 $script:BootstrapSha256 = 'f3319958f1a4e0760ec353c4faacc06086db55fd94a09a236b807b22299a02da'

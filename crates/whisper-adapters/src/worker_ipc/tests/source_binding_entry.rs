@@ -11,6 +11,7 @@ fn existing_source_binding_is_reused_and_failed_acquisition_is_not_inserted() {
     writer.append(&vec![0_i16; 16_000]).unwrap();
     writer.finish().unwrap();
     let registry = root.join("registry");
+    crate::source_provenance::initialize(&registry).unwrap();
     let mut request = unified_import_request(&root, &source, 0xeca1);
     let key = (request.job_id, request.generation.get());
     let mut runtime = ImportRuntime::new(

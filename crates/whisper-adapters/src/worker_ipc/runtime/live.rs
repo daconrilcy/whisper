@@ -292,47 +292,24 @@ impl ImportRuntime {
         events: &mut VecDeque<ImportEvent>,
     ) -> Result<(), String> {
         let session = whisper_core::parakeet_scheduler::SchedulerSession { job_id, generation };
-        let Some(state) = self.unified_sessions.get_mut(&session) else {
-            return Err("UnifiedCaptureMissing".into());
-        };
-        if !state.source.is_capture() {
-            return Err("UnifiedCaptureSourceMismatch".into());
-        }
-        if state.source_closed {
+        let Some(stopped) = self.stop_unified_capture_source(session)? else {
             return Ok(());
-        }
-        let (total_samples, final_acknowledgements) = state
-            .source
-            .stop_capture()
-            .map_err(|error| format!("CaptureStop: {error}"))?
-            .ok_or_else(|| "UnifiedCaptureMissing".to_owned())?;
-        let final_durable_samples = state
-            .durable_samples
-            .max(
-                final_acknowledgements
-                    .iter()
-                    .map(|ack| ack.flushed_samples)
-                    .max()
-                    .unwrap_or(0),
-            )
-            .min(total_samples);
-        if final_durable_samples != total_samples {
-            return Err(format!(
-                "CaptureStop: final durable acknowledgement {} does not cover closed source {total_samples}",
-                final_durable_samples
-            ));
-        }
-        let final_gain_updates = state.source.take_gain_events();
-        state.available_samples = total_samples;
-        state.durable_samples = final_durable_samples;
-        state.source_closed = true;
-        let source = crate::parakeet_audio::PcmPartStore::open(&state.request.source_path);
-        let request = self
+        };
+        let mut capture_request = stopped.request;
+        let total_samples = stopped.total_samples;
+        let final_durable_samples = stopped.durable_samples;
+        let final_gain_updates = stopped.gain_updates;
+        let source = crate::parakeet_audio::PcmPartStore::open(&capture_request.source_path);
+        capture_request = self
             .unified_archives
             .get_mut(&session)
             .ok_or_else(|| "ArchiveSessionMissing".to_owned())?
-            .prepare_segmented_capture(state.request.clone(), &source, None, None)?;
-        state.request = request.clone();
+            .prepare_segmented_capture(capture_request, &source, None, None)?;
+        self.register_unified_capture_admission_if_configured(&capture_request)?;
+        self.unified_sessions
+            .get_mut(&session)
+            .ok_or_else(|| "UnifiedCaptureMissing".to_owned())?
+            .request = capture_request.clone();
         self.parakeet_scheduler
             .clear_preview(session)
             .map_err(|error| format!("SchedulerPreview: {error:?}"))?;
@@ -346,14 +323,14 @@ impl ImportRuntime {
                 first_frame: gain.first_frame,
             });
         }
-        events.push_back(ImportEvent::Prepared(request));
+        events.push_back(ImportEvent::Prepared(capture_request));
         events.push_back(ImportEvent::ParakeetCaptureProgress {
             job_id,
             generation,
             // Unified capture progress is correlated by JobId and generation.
             session_id: 0,
-            captured_samples: state.available_samples,
-            audio_durable_samples: state.durable_samples,
+            captured_samples: total_samples,
+            audio_durable_samples: final_durable_samples,
         });
         Ok(())
     }

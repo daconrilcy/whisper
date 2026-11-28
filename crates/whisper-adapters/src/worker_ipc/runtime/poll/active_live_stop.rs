@@ -167,10 +167,29 @@ impl ImportRuntime {
         confirmed: u64,
         pcm_sha256: [u8; 32],
     ) -> Result<ImportEvent, (JobId, Generation, String)> {
-        let publish_result = self
-            .live_archive
-            .as_mut()
-            .map(|archive| archive.publish(durable, confirmed, pcm_sha256));
+        let registry_root = self.snapshot_registry_root.clone();
+        let provenance_error = self.source_provenance_error.clone();
+        let publish_result = self.live_archive.as_mut().map(|archive| {
+            archive.publish_with_source_admission(
+                durable,
+                confirmed,
+                pcm_sha256,
+                |request, audio_path, audio_sha256| {
+                    if let Some(error) = provenance_error {
+                        return Err(format!("SourceProvenanceUnavailable: {error}"));
+                    }
+                    let Some(registry_root) = registry_root else {
+                        return Ok(());
+                    };
+                    crate::worker_ipc::runtime::register_live_audio_admission(
+                        &registry_root,
+                        request,
+                        audio_path,
+                        audio_sha256,
+                    )
+                },
+            )
+        });
         if let Some(Err(error)) = publish_result {
             if let Some(live) = self.live.as_mut() {
                 live.stop_capture();

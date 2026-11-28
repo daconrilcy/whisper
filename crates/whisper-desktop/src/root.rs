@@ -1,8 +1,8 @@
-use std::{
-    path::PathBuf,
-    sync::mpsc::{self, Receiver, TryRecvError},
-    time::Duration,
+use std::sync::{
+    Arc, Mutex,
+    mpsc::{self, Receiver, TryRecvError},
 };
+use std::{collections::HashMap, path::PathBuf, time::Duration};
 use whisper_adapters::model_catalog::CatalogSnapshot;
 use whisper_adapters::{
     gpu_inventory::WindowsGpuInventoryPort,
@@ -15,17 +15,17 @@ use whisper_adapters::{
 use whisper_core::gpu_inventory_app::GpuInventoryApp;
 use whisper_core::model_selection_app::ModelCommandGuard;
 use whisper_core::path_settings::{
-    ModelPreferenceSaveStatus, ModelPreferencesApp, StartupComputePreference,
+    ModelPreferenceSaveStatus, ModelPreferencesApp, PreferenceOrigin, StartupComputePreference,
 };
 use whisper_core::path_settings::{PathDefaults, PathSettingsApp};
 use whisper_core::{
     AppCommand, AppView, Application, ApplicationError, ComputeChoice, ImportApplication,
-    ImportIoPort,
+    ImportEffect, ImportIoPort,
     model_catalog::{ModelAvailability, ModelId},
     model_registry,
 };
 use whisper_desktop::ui::{
-    ModelPreferenceCommand, ModelPreferenceEvent, ModelSelectionRuntime,
+    ModelPreferenceCommand, ModelPreferenceEvent, ModelRouteAvailability, ModelSelectionRuntime,
     model_preference_command_channel,
 };
 
@@ -45,6 +45,7 @@ pub struct DesktopComposition {
     pub unified_candidate_enabled: bool,
     pub startup_message: Option<String>,
     pub paths: PathSettingsApp,
+    pub folder_opener: Box<dyn whisper_core::ports::FolderOpenerPort>,
     pub gpu_probe: Receiver<Result<(), String>>,
     pub gpu_inventory: GpuInventoryApp,
     pub model_selection: ModelSelectionRuntime,
@@ -126,7 +127,9 @@ pub fn compose() -> DesktopComposition {
         if (personal_install || TURBO_DISTRIBUTION) && preference_file.is_none() {
             let _ = preference_event_sender.send(ModelPreferenceEvent::Initialized {
                 model: None,
-                startup_compute: StartupComputePreference::FollowProbe,
+                model_origin: PreferenceOrigin::Default,
+                startup_compute: StartupComputePreference::Auto,
+                compute_origin: PreferenceOrigin::Default,
                 notice: Some(if TURBO_DISTRIBUTION {
                     "Édition Turbo indisponible : LOCALAPPDATA n'est pas défini.".into()
                 } else {
@@ -148,7 +151,9 @@ pub fn compose() -> DesktopComposition {
         let Ok(mut preferences) = preferences else {
             let _ = preference_event_sender.send(ModelPreferenceEvent::Initialized {
                 model: None,
-                startup_compute: StartupComputePreference::FollowProbe,
+                model_origin: PreferenceOrigin::Default,
+                startup_compute: StartupComputePreference::Auto,
+                compute_origin: PreferenceOrigin::Default,
                 notice: Some("Impossible de lire les préférences de modèle.".into()),
             });
             return;
@@ -166,7 +171,9 @@ pub fn compose() -> DesktopComposition {
         if preference_event_sender
             .send(ModelPreferenceEvent::Initialized {
                 model: preferred_model,
+                model_origin: preferences.model_origin,
                 startup_compute: preferences.startup_compute,
+                compute_origin: preferences.compute_origin,
                 notice,
             })
             .is_err()
@@ -254,6 +261,16 @@ pub fn compose() -> DesktopComposition {
     let historical_model_path = whisper_desktop::ui::default_model_path();
     let cpu_parakeet = configured_parakeet_worker();
     let gpu_parakeet = configured_gpu_parakeet_worker();
+    let route_availability = ModelRouteAvailability {
+        turbo_cpu: workers.cpu.is_file(),
+        turbo_gpu: workers.gpu.is_file(),
+        parakeet_cpu: cpu_parakeet
+            .as_ref()
+            .is_some_and(parakeet_worker_runtime_is_qualified),
+        parakeet_gpu: gpu_parakeet
+            .as_ref()
+            .is_some_and(parakeet_gpu_worker_runtime_is_qualified),
+    };
     let snapshot_registry = reprocessing_snapshot_registry_root(turbo_root.as_deref());
     let native_candidate_enabled = !TURBO_DISTRIBUTION
         && cfg!(feature = "personal-install")
@@ -278,7 +295,7 @@ pub fn compose() -> DesktopComposition {
             snapshot_registry,
         )
     };
-    let application = edition_admission::guarded_application_for_edition(
+    let application = guarded_application_for_edition(
         io,
         &model_root,
         historical_model_path,
@@ -311,12 +328,14 @@ pub fn compose() -> DesktopComposition {
             Some("Vérification du GPU en cours…".into())
         },
         paths,
+        folder_opener: Box::new(whisper_adapters::open_folder::WindowsFolderOpener),
         gpu_probe: receiver,
         gpu_inventory: GpuInventoryApp::new(Box::new(gpu_inventory)),
         model_selection: ModelSelectionRuntime {
             catalog: catalog_receiver,
             preference_events: preference_event_receiver,
             preference_commands: preference_command_sender,
+            routes: Some(route_availability),
         },
         reactivity_log_path: if PACKAGED_DISTRIBUTION {
             turbo_log_paths.map(|(reactivity_log, _)| reactivity_log)
@@ -483,20 +502,24 @@ fn parakeet_gpu_route_is_qualified(snapshot: &CatalogSnapshot) -> bool {
     if !parakeet_artifact_matches(snapshot) {
         return false;
     }
-    configured_gpu_parakeet_worker().is_some_and(|paths| {
-        paths
-            .gpu_qualification_key(whisper_core::parakeet_ipc::PARAKEET_PROFILE_IMPORT_SINGLE_PASS)
-            .is_ok_and(|actual| {
-                if cfg!(feature = "personal-install") {
-                    actual.is_registered_personal_import()
-                } else {
-                    actual
-                        == whisper_adapters::archive::ArchiveQualificationKey::parakeet_gpu_test()
-                }
-            })
-    })
+    configured_gpu_parakeet_worker()
+        .as_ref()
+        .is_some_and(parakeet_gpu_worker_runtime_is_qualified)
 }
 
+fn parakeet_gpu_worker_runtime_is_qualified(
+    paths: &whisper_adapters::parakeet_import::ParakeetWorkerPaths,
+) -> bool {
+    paths
+        .gpu_qualification_key(whisper_core::parakeet_ipc::PARAKEET_PROFILE_IMPORT_SINGLE_PASS)
+        .is_ok_and(|actual| {
+            if cfg!(feature = "personal-install") {
+                actual.is_registered_personal_import()
+            } else {
+                actual == whisper_adapters::archive::ArchiveQualificationKey::parakeet_gpu_test()
+            }
+        })
+}
 fn gpu_worker_file_metadata(
     paths: &whisper_adapters::parakeet_import::ParakeetWorkerPaths,
 ) -> Option<Vec<whisper_adapters::model_catalog::ArtifactFileIdentity>> {
@@ -613,7 +636,7 @@ fn apply_parakeet_gpu_availability(snapshot: &mut CatalogSnapshot, gpu_verified:
 }
 
 pub struct DesktopAdmissionApplication<P> {
-    inner: ImportApplication<P>,
+    inner: ImportApplication<DeferredGpuCandidateIo<P>>,
     admission_catalog: Receiver<CatalogSnapshot>,
     admission_guard: Option<ModelCommandGuard>,
     admission_catalog_failed: bool,
@@ -625,12 +648,75 @@ pub struct DesktopAdmissionApplication<P> {
     visible_inspection: Option<InspectionActionKey>,
     inspection_sequence: u64,
     admission_snapshot: CatalogSnapshot,
-    pending_gpu_candidate: Option<(
-        whisper_core::JobId,
-        whisper_core::Generation,
-        Option<whisper_core::gpu_inventory::GpuRuntimeIdentity>,
-    )>,
+    pending_gpu_candidates: PendingGpuCandidates,
     turbo_edition: bool,
+}
+
+type GpuCandidateKey = (whisper_core::JobId, whisper_core::Generation);
+type GpuCandidate = Option<whisper_core::gpu_inventory::GpuRuntimeIdentity>;
+type GpuCandidateMap = HashMap<GpuCandidateKey, GpuCandidate>;
+type PortResult<T> = Result<T, whisper_core::ports::PortError>;
+
+#[derive(Clone, Default)]
+struct PendingGpuCandidates(Arc<Mutex<GpuCandidateMap>>);
+
+impl PendingGpuCandidates {
+    fn insert(&self, identity: GpuCandidateKey, candidate: GpuCandidate) -> PortResult<()> {
+        self.0
+            .lock()
+            .map_err(|_| whisper_core::ports::PortError::Unavailable)?
+            .insert(identity, candidate);
+        Ok(())
+    }
+
+    fn candidate(&self, identity: &GpuCandidateKey) -> PortResult<Option<GpuCandidate>> {
+        Ok(self
+            .0
+            .lock()
+            .map_err(|_| whisper_core::ports::PortError::Unavailable)?
+            .get(identity)
+            .cloned())
+    }
+
+    fn remove(&self, identity: &GpuCandidateKey) -> PortResult<Option<GpuCandidate>> {
+        Ok(self
+            .0
+            .lock()
+            .map_err(|_| whisper_core::ports::PortError::Unavailable)?
+            .remove(identity))
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.0.lock().is_ok_and(|values| values.is_empty())
+    }
+}
+
+struct DeferredGpuCandidateIo<P> {
+    inner: P,
+    pending_gpu_candidates: PendingGpuCandidates,
+}
+
+impl<P: ImportIoPort> ImportIoPort for DeferredGpuCandidateIo<P> {
+    fn submit(&mut self, effect: ImportEffect) -> PortResult<()> {
+        if let ImportEffect::ProcessQueued(request) = &effect {
+            let identity = (request.job_id, request.generation);
+            let candidate = self.pending_gpu_candidates.candidate(&identity)?;
+            if let Some(candidate) = candidate {
+                self.inner.submit(ImportEffect::SetGpuCandidate {
+                    job_id: identity.0,
+                    generation: identity.1,
+                    candidate,
+                })?;
+                self.pending_gpu_candidates.remove(&identity)?;
+            }
+        }
+        self.inner.submit(effect)
+    }
+
+    fn poll(&mut self) -> PortResult<Option<whisper_core::ports::ImportEvent>> {
+        self.inner.poll()
+    }
 }
 
 fn guarded_application<P: ImportIoPort>(
@@ -639,12 +725,30 @@ fn guarded_application<P: ImportIoPort>(
     historical_model_path: String,
     admission_catalog: Receiver<CatalogSnapshot>,
 ) -> DesktopAdmissionApplication<P> {
+    guarded_application_for_edition(
+        io,
+        model_root,
+        historical_model_path,
+        admission_catalog,
+        false,
+    )
+}
+
+fn guarded_application_for_edition<P: ImportIoPort>(
+    io: P,
+    model_root: &std::path::Path,
+    historical_model_path: String,
+    admission_catalog: Receiver<CatalogSnapshot>,
+    turbo_edition: bool,
+) -> DesktopAdmissionApplication<P> {
+    let pending_gpu_candidates = PendingGpuCandidates::default();
     edition_admission::guarded_application_for_edition(
         io,
         model_root,
         historical_model_path,
         admission_catalog,
-        TURBO_DISTRIBUTION,
+        turbo_edition,
+        pending_gpu_candidates,
     )
 }
 
@@ -972,13 +1076,58 @@ impl<P: ImportIoPort> DesktopAdmissionApplication<P> {
             )
         });
         match command {
-            AppCommand::StartImport { .. }
-            | AppCommand::ProcessQueued { .. }
-            | AppCommand::StartLiveConfigured { .. }
+            AppCommand::StartImport { .. } => view.close_requested,
+            AppCommand::StartLiveConfigured { .. }
             | AppCommand::StartUnifiedLiveConfigured { .. }
             | AppCommand::StartDirectLiveConfigured { .. } => view.close_requested || active,
             AppCommand::ResumeInterrupted { request } => {
-                view.close_requested || active || request.generation.next().is_none()
+                let identity = (request.job_id, request.generation);
+                let next_generation = request.generation.next();
+                let resumable = view.queue.iter().any(|entry| {
+                    (entry.request.job_id, entry.request.generation) == identity
+                        && (entry.status == whisper_core::ports::ImportQueueStatus::Interrupted
+                            || (entry.status == whisper_core::ports::ImportQueueStatus::Waiting
+                                && entry.intent
+                                    == next_generation.map(|generation| {
+                                        whisper_core::ports::ImportQueueIntent::ResumeInterrupted {
+                                            generation,
+                                        }
+                                    })))
+                });
+                view.close_requested || active || next_generation.is_none() || !resumable
+            }
+            AppCommand::ProcessQueued { request } => {
+                let identity = (request.job_id, request.generation);
+                let Some(entry) = view
+                    .queue
+                    .iter()
+                    .find(|entry| (entry.request.job_id, entry.request.generation) == identity)
+                else {
+                    return true;
+                };
+                let can_process = match entry.status {
+                    whisper_core::ports::ImportQueueStatus::Queued
+                    | whisper_core::ports::ImportQueueStatus::AwaitingChoice
+                    | whisper_core::ports::ImportQueueStatus::Imported => true,
+                    whisper_core::ports::ImportQueueStatus::Waiting => {
+                        entry.intent == Some(whisper_core::ports::ImportQueueIntent::Transcribe)
+                            && view
+                                .queue
+                                .iter()
+                                .filter(|candidate| {
+                                    candidate.status
+                                        == whisper_core::ports::ImportQueueStatus::Waiting
+                                        && candidate.intent.is_some()
+                                        && candidate.intent_order.is_some()
+                                })
+                                .min_by_key(|candidate| candidate.intent_order)
+                                .is_some_and(|head| {
+                                    (head.request.job_id, head.request.generation) == identity
+                                })
+                    }
+                    _ => false,
+                };
+                view.close_requested || active || !can_process
             }
             AppCommand::EnqueueImport { .. } => {
                 view.close_requested || (active && view.direct_capture_phase.is_some())
@@ -1002,11 +1151,16 @@ impl<P: ImportIoPort> Application for DesktopAdmissionApplication<P> {
         if let Some(Err(reason)) = self.admission_result(&command) {
             let notice = self.inspection_notice(&command, reason);
             self.admission_notice = Some(notice.clone());
-            self.pending_gpu_candidate = None;
+            if let Some(identity) = gpu_candidate_identity(&command) {
+                self.pending_gpu_candidates
+                    .remove(&identity)
+                    .map_err(|_| ApplicationError::PortUnavailable)?;
+            }
             let mut view = self.inner.view();
             view.message = Some(notice);
             return Ok(view);
         }
+        self.apply_pending_gpu_candidate(&command)?;
         let is_refresh = matches!(&command, AppCommand::Refresh);
         if matches!(&command, AppCommand::RequestClose) {
             if let Some(requests) = &self.inspection_requests {
@@ -1016,29 +1170,8 @@ impl<P: ImportIoPort> Application for DesktopAdmissionApplication<P> {
             self.visible_inspection = None;
             self.admission_notice = None;
         }
-        let is_model_start = matches!(
-            &command,
-            AppCommand::StartImport { .. }
-                | AppCommand::EnqueueImport { .. }
-                | AppCommand::ProcessQueued { .. }
-                | AppCommand::ResumeInterrupted { .. }
-                | AppCommand::StartLiveConfigured { .. }
-                | AppCommand::StartUnifiedLiveConfigured { .. }
-                | AppCommand::StartDirectLiveConfigured { .. }
-        );
         if let Some(key) = inspection_action_key(&command) {
             self.release_inspection(key);
-        }
-        if is_model_start
-            && let Some((job_id, generation, candidate)) = self.pending_gpu_candidate.take()
-            && command.targets(job_id, generation)
-        {
-            if !self.core_refuses_before_effect(&command) {
-                self.inner
-                    .set_gpu_candidate(job_id, generation, candidate)?;
-            }
-        } else if !is_model_start {
-            self.pending_gpu_candidate = None;
         }
         let mut view = self.inner.dispatch(command)?;
         self.reconcile_inspection_interests(&view);
@@ -1063,8 +1196,55 @@ impl<P: ImportIoPort> Application for DesktopAdmissionApplication<P> {
         generation: whisper_core::Generation,
         candidate: Option<whisper_core::gpu_inventory::GpuRuntimeIdentity>,
     ) -> Result<(), ApplicationError> {
-        self.pending_gpu_candidate = Some((job_id, generation, candidate));
+        self.pending_gpu_candidates
+            .insert((job_id, generation), candidate)
+            .map_err(|_| ApplicationError::PortUnavailable)?;
         Ok(())
+    }
+}
+
+impl<P: ImportIoPort> DesktopAdmissionApplication<P> {
+    fn apply_pending_gpu_candidate(
+        &mut self,
+        command: &AppCommand,
+    ) -> Result<(), ApplicationError> {
+        let Some(identity) = gpu_candidate_identity(command) else {
+            return Ok(());
+        };
+        let admission_is_durable = matches!(
+            command,
+            AppCommand::StartImport { .. } | AppCommand::EnqueueImport { .. }
+        );
+        if admission_is_durable || !self.core_refuses_before_effect(command) {
+            let candidate = self
+                .pending_gpu_candidates
+                .remove(&identity)
+                .map_err(|_| ApplicationError::PortUnavailable)?;
+            if let Some(candidate) = candidate {
+                self.inner
+                    .set_gpu_candidate(identity.0, identity.1, candidate)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn gpu_candidate_identity(
+    command: &AppCommand,
+) -> Option<(whisper_core::JobId, whisper_core::Generation)> {
+    match command {
+        AppCommand::ResumeInterrupted { request } => {
+            Some((request.job_id, request.generation.next()?))
+        }
+        AppCommand::StartImport { .. }
+        | AppCommand::EnqueueImport { .. }
+        | AppCommand::ProcessQueued { .. }
+        | AppCommand::StartLiveConfigured { .. }
+        | AppCommand::StartUnifiedLiveConfigured { .. }
+        | AppCommand::StartDirectLiveConfigured { .. } => command
+            .identity()
+            .map(|identity| (identity.job_id, identity.generation)),
+        _ => None,
     }
 }
 
@@ -1830,123 +2010,6 @@ mod tests {
     }
 
     #[test]
-    fn active_job_refuses_interrupted_resume_without_gpu_candidate_effect() {
-        let model_root = fixture_root("active-resume-admission");
-        std::fs::create_dir_all(&model_root).unwrap();
-        let io = RecordingIo::default();
-        let effects = io.effects.clone();
-        let snapshot = admission_snapshot(&model_root, ModelAvailability::Ready);
-        let model_path = model_root
-            .join(
-                model_registry::model(ModelId::WhisperLargeV3Turbo)
-                    .artifact
-                    .file_name,
-            )
-            .to_string_lossy()
-            .into_owned();
-        let mut app = guarded_application(
-            io,
-            &model_root,
-            "C:/known/turbo.bin".into(),
-            admission_receiver(snapshot),
-        );
-        let request = request(model_path, turbo_sha(), "archive".into());
-        app.dispatch(AppCommand::StartImport {
-            request: request.clone(),
-        })
-        .unwrap();
-        app.set_gpu_candidate(request.job_id, request.generation, None)
-            .unwrap();
-
-        assert_eq!(
-            app.dispatch(AppCommand::ResumeInterrupted { request }),
-            Err(ApplicationError::InvalidCommand)
-        );
-        assert!(
-            effects
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|effect| !matches!(effect, ImportEffect::SetGpuCandidate { .. }))
-        );
-    }
-
-    #[test]
-    fn terminal_job_state_allows_new_gpu_start_with_candidate_before_start_effect() {
-        let model_root = fixture_root("terminal-gpu-restart");
-        std::fs::create_dir_all(&model_root).unwrap();
-        let io = RecordingIo::default();
-        let effects = io.effects.clone();
-        let events = io.events.clone();
-        let snapshot = admission_snapshot(&model_root, ModelAvailability::Ready);
-        let model_path = model_root
-            .join(
-                model_registry::model(ModelId::WhisperLargeV3Turbo)
-                    .artifact
-                    .file_name,
-            )
-            .to_string_lossy()
-            .into_owned();
-        let mut app = guarded_application(
-            io,
-            &model_root,
-            "C:/known/turbo.bin".into(),
-            admission_receiver(snapshot),
-        );
-        let previous = request(model_path.clone(), turbo_sha(), "archive".into());
-        app.dispatch(AppCommand::StartImport {
-            request: previous.clone(),
-        })
-        .unwrap();
-        events.lock().unwrap().push_back(ImportEvent::Failed {
-            job_id: previous.job_id,
-            generation: previous.generation,
-            message: "échec simulé".into(),
-        });
-        let terminal = app.dispatch(AppCommand::Refresh).unwrap();
-        assert_eq!(
-            terminal.active_job,
-            Some((previous.job_id, whisper_core::JobState::Recoverable))
-        );
-
-        let mut next = request(model_path, turbo_sha(), "archive".into());
-        next.job_id = JobId(902);
-        next.config.compute = ComputeChoice::Gpu;
-        let candidate = whisper_core::gpu_inventory::GpuRuntimeIdentity {
-            generation: 1,
-            pnp_instance_id: "PCI\\VEN_10DE&DEV_1B06".into(),
-            dxgi_rank: 0,
-            luid: 7,
-            pci_id: "10DE:1B06".into(),
-            cuda_ordinal: 0,
-            ggml_ordinal: 0,
-        };
-        app.set_gpu_candidate(next.job_id, next.generation, Some(candidate.clone()))
-            .unwrap();
-        app.dispatch(AppCommand::StartImport {
-            request: next.clone(),
-        })
-        .unwrap();
-
-        let effects = effects.lock().unwrap();
-        assert!(matches!(
-            effects.as_slice(),
-            [
-                ImportEffect::Prepare(_),
-                ImportEffect::SetGpuCandidate {
-                    job_id,
-                    generation,
-                    candidate: Some(actual),
-                },
-                ImportEffect::Prepare(request),
-            ] if *job_id == next.job_id
-                && *generation == next.generation
-                && actual == &candidate
-                && request == &next
-        ));
-    }
-
-    #[test]
     fn composed_catalog_rejects_turbo_changed_after_admission_before_worker_start() {
         let model_root = fixture_root("runtime-catalog");
         std::fs::create_dir_all(&model_root).unwrap();
@@ -2044,4 +2107,5 @@ mod tests {
             root.join("settings/settings.json")
         );
     }
+    include!("root/tests/queue_admission.rs");
 }

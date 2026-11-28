@@ -10,7 +10,9 @@ use std::{
 use whisper_adapters::model_catalog::{
     artifact_sha256_full_read_count, cached_artifact_sha256, model_sha256_full_read_count,
 };
-use whisper_core::ports::{ImportEvent, ImportQueueEntry, ImportQueueStatus, PortError};
+use whisper_core::ports::{
+    ImportEvent, ImportQueueEntry, ImportQueueIntent, ImportQueueStatus, PortError,
+};
 use whisper_core::{
     Generation, ImportEffect, ImportRequest, JobConfig, JobId, LanguageChoice, LiveRequest,
 };
@@ -457,31 +459,26 @@ fn queue_entry(request: &ImportRequest, resume: bool) -> ImportQueueEntry {
     ImportQueueEntry {
         sequence: request.job_id.0 as u64,
         request: request.clone(),
-        status: if resume {
-            ImportQueueStatus::Interrupted
+        status: ImportQueueStatus::Waiting,
+        intent: Some(if resume {
+            ImportQueueIntent::ResumeInterrupted {
+                generation: request.generation.next().unwrap(),
+            }
         } else {
-            ImportQueueStatus::Queued
-        },
+            ImportQueueIntent::Transcribe
+        }),
+        intent_order: Some(request.job_id.0 as u64),
     }
 }
 
 fn explicit_retry_requires_new_click(resume: bool) {
     let mut harness = Harness::new();
     let request = harness.request();
-    let status = if resume {
-        ImportQueueStatus::Interrupted
-    } else {
-        ImportQueueStatus::Queued
-    };
     harness
         .events
         .lock()
         .unwrap()
-        .push_back(ImportEvent::Queue(vec![ImportQueueEntry {
-            sequence: 1,
-            request: request.clone(),
-            status,
-        }]));
+        .push_back(ImportEvent::Queue(vec![queue_entry(&request, resume)]));
     let before = harness.app.dispatch(AppCommand::Refresh).unwrap();
     let command = || {
         if resume {
@@ -498,7 +495,11 @@ fn explicit_retry_requires_new_click(resume: bool) {
         .app
         .set_gpu_candidate(
             request.job_id,
-            request.generation,
+            if resume {
+                request.generation.next().unwrap()
+            } else {
+                request.generation
+            },
             Some(whisper_core::gpu_inventory::GpuRuntimeIdentity {
                 generation: 1,
                 pnp_instance_id: "old proof".into(),
@@ -519,7 +520,7 @@ fn explicit_retry_requires_new_click(resume: bool) {
     assert_eq!(refused.queue, before.queue);
     assert_eq!(refused.active_generation, before.active_generation);
     assert!(harness.effects.lock().unwrap().is_empty());
-    assert!(harness.app.pending_gpu_candidate.is_none());
+    assert!(harness.app.pending_gpu_candidates.is_empty());
     harness.app.dispatch(command()).unwrap();
     let need = harness.receiver.next(Duration::ZERO).unwrap().unwrap();
     assert_eq!(need.model, ModelId::ParakeetTdt06BV3);
@@ -542,7 +543,15 @@ fn explicit_retry_requires_new_click(resume: bool) {
     );
     harness
         .app
-        .set_gpu_candidate(request.job_id, request.generation, None)
+        .set_gpu_candidate(
+            request.job_id,
+            if resume {
+                request.generation.next().unwrap()
+            } else {
+                request.generation
+            },
+            None,
+        )
         .unwrap();
     harness.app.dispatch(command()).unwrap();
     let effects = harness.effects.lock().unwrap();
@@ -714,15 +723,7 @@ fn check_queue_removal_before_observation(resume: bool) {
         .events
         .lock()
         .unwrap()
-        .push_back(ImportEvent::Queue(vec![ImportQueueEntry {
-            sequence: 1,
-            request: request.clone(),
-            status: if resume {
-                ImportQueueStatus::Interrupted
-            } else {
-                ImportQueueStatus::Queued
-            },
-        }]));
+        .push_back(ImportEvent::Queue(vec![queue_entry(&request, resume)]));
     harness.app.dispatch(AppCommand::Refresh).unwrap();
     harness
         .app

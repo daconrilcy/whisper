@@ -6,6 +6,7 @@ pub(super) fn guarded_application_for_edition<P: ImportIoPort>(
     historical_model_path: String,
     admission_catalog: Receiver<CatalogSnapshot>,
     turbo_edition: bool,
+    pending_gpu_candidates: PendingGpuCandidates,
 ) -> DesktopAdmissionApplication<P> {
     let app_model_path = model_root
         .join(
@@ -27,7 +28,11 @@ pub(super) fn guarded_application_for_edition<P: ImportIoPort>(
         accepted_paths,
     );
     DesktopAdmissionApplication {
-        inner: ImportApplication::new(io).with_model_guard(core_guard),
+        inner: ImportApplication::new(DeferredGpuCandidateIo {
+            inner: io,
+            pending_gpu_candidates: pending_gpu_candidates.clone(),
+        })
+        .with_model_guard(core_guard),
         admission_catalog,
         admission_guard: None,
         admission_catalog_failed: false,
@@ -39,7 +44,7 @@ pub(super) fn guarded_application_for_edition<P: ImportIoPort>(
         visible_inspection: None,
         inspection_sequence: 0,
         admission_snapshot: model_catalog::uninspected_snapshot(model_root, 1),
-        pending_gpu_candidate: None,
+        pending_gpu_candidates,
         turbo_edition,
     }
 }

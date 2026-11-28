@@ -35,6 +35,11 @@ mod unified;
 pub struct ImportApplication<P> {
     io: P,
     view: AppView,
+    history_destination: Option<String>,
+    queue_destination: Option<String>,
+    pending_history_refresh_retry: std::collections::VecDeque<String>,
+    history_scans_in_flight: std::collections::HashMap<String, usize>,
+    history_scan_order: std::collections::VecDeque<String>,
     active: Option<CommandIdentity>,
     request: Option<ImportRequest>,
     direct_live: bool,
@@ -44,12 +49,15 @@ pub struct ImportApplication<P> {
     pending_live_segments: std::collections::BTreeMap<u64, crate::ports::WorkerSegment>,
     parakeet_confirmed: Vec<crate::ports::WorkerSegment>,
     pending_enqueues: Vec<CommandIdentity>,
+    pending_admission_acks: Vec<CommandIdentity>,
     auto_stop_after_speech_samples: Option<u64>,
     ended_at: Option<u64>,
     stopping: Option<CommandIdentity>,
     max_segment_offset: u64,
     final_source_samples: Option<u64>,
     model_guard: Option<crate::model_selection_app::ModelCommandGuard>,
+    gpu_candidates:
+        std::collections::HashMap<(JobId, u64), Option<crate::gpu_inventory::GpuRuntimeIdentity>>,
     automatic_final_identity: Option<CommandIdentity>,
     automatic_final_view_identity: Option<CommandIdentity>,
     automatic_final_state: Option<AutomaticFinalJobState>,
@@ -63,6 +71,7 @@ pub struct ImportApplication<P> {
     current_unified_audio_request: Option<((JobId, Generation), u64)>,
     close_queue_removals: Vec<CommandIdentity>,
     close_active_stop_submitted: bool,
+    published_waiting_queue_ack: Option<CommandIdentity>,
 }
 
 struct UnifiedCaptureAdmission {
@@ -100,6 +109,11 @@ impl<P: ImportIoPort> ImportApplication<P> {
         Self {
             io,
             view: AppView::default(),
+            history_destination: None,
+            queue_destination: None,
+            pending_history_refresh_retry: std::collections::VecDeque::new(),
+            history_scans_in_flight: std::collections::HashMap::new(),
+            history_scan_order: std::collections::VecDeque::new(),
             active: None,
             request: None,
             direct_live: false,
@@ -109,12 +123,14 @@ impl<P: ImportIoPort> ImportApplication<P> {
             pending_live_segments: std::collections::BTreeMap::new(),
             parakeet_confirmed: Vec::new(),
             pending_enqueues: Vec::new(),
+            pending_admission_acks: Vec::new(),
             auto_stop_after_speech_samples: None,
             ended_at: None,
             stopping: None,
             max_segment_offset: 0,
             final_source_samples: None,
             model_guard: None,
+            gpu_candidates: std::collections::HashMap::new(),
             automatic_final_identity: None,
             automatic_final_view_identity: None,
             automatic_final_state: None,
@@ -128,6 +144,7 @@ impl<P: ImportIoPort> ImportApplication<P> {
             current_unified_audio_request: None,
             close_queue_removals: Vec::new(),
             close_active_stop_submitted: false,
+            published_waiting_queue_ack: None,
         }
     }
 

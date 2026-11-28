@@ -79,6 +79,28 @@ pub enum JobState {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ImportQueueStatus {
+    /// Legacy admission state. Recovery displays it as an imported item and never calculates it.
+    Queued,
+    AwaitingChoice,
+    Imported,
+    Waiting,
+    Running,
+    Cancelling,
+    Published,
+    Cancelled,
+    Failed,
+    Interrupted,
+}
+
+/// Durable user intent to calculate an admitted import.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ImportQueueIntent {
+    Transcribe,
+    ResumeInterrupted { generation: Generation },
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransitionError {
     InvalidTransition { from: JobState, to: JobState },

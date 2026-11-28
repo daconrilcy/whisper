@@ -41,6 +41,21 @@ pub(crate) struct VerifiedSource {
 
 impl VerifiedFile {
     pub fn open(path: &Path, directory: bool) -> Result<Self, String> {
+        Self::open_with_share(path, directory, FILE_SHARE_READ.0)
+    }
+
+    /// Holds an identity-checked handle while removing every recorded hard-link
+    /// path in a managed cascade. Write sharing stays denied; delete sharing is
+    /// needed only so all names for the same file ID can be opened together.
+    pub fn open_cascade(path: &Path, directory: bool) -> Result<Self, String> {
+        Self::open_with_share(
+            path,
+            directory,
+            FILE_SHARE_READ.0 | windows::Win32::Storage::FileSystem::FILE_SHARE_DELETE.0,
+        )
+    }
+
+    fn open_with_share(path: &Path, directory: bool, share_mode: u32) -> Result<Self, String> {
         let flags = FILE_FLAG_OPEN_REPARSE_POINT.0
             | if directory {
                 FILE_FLAG_BACKUP_SEMANTICS.0
@@ -51,7 +66,7 @@ impl VerifiedFile {
             .access_mode(
                 DELETE.0 | FILE_READ_ATTRIBUTES.0 | if directory { 0 } else { FILE_GENERIC_READ.0 },
             )
-            .share_mode(FILE_SHARE_READ.0)
+            .share_mode(share_mode)
             .custom_flags(flags)
             .open(path)
             .map_err(|error| {
@@ -110,6 +125,10 @@ impl VerifiedFile {
     ) -> Result<(), String> {
         self.verify(expected)?;
         if let Some(expected_sha256) = expected_sha256 {
+            use std::io::{Seek, SeekFrom};
+            self.file.seek(SeekFrom::Start(0)).map_err(|error| {
+                format!("CleanupIdentityChanged: repositionner l’objet: {error}")
+            })?;
             let mut hasher = sha2::Sha256::new();
             let mut buffer = [0_u8; 64 * 1024];
             loop {
@@ -146,7 +165,10 @@ impl VerifiedFile {
     }
 }
 
-fn identity_for_handle(file: &File, expect_directory: bool) -> Result<FileIdentity, String> {
+pub(crate) fn identity_for_handle(
+    file: &File,
+    expect_directory: bool,
+) -> Result<FileIdentity, String> {
     let mut id = FILE_ID_INFO::default();
     // SAFETY: `file` owns a valid handle, `id` is writable storage with the
     // exact Win32 structure layout, and the size matches the structure.
@@ -238,19 +260,32 @@ fn sha256_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, time::SystemTime};
+    use std::{
+        fs,
+        sync::atomic::{AtomicU64, Ordering},
+        time::SystemTime,
+    };
+
+    static SANDBOX_ID: AtomicU64 = AtomicU64::new(0);
 
     fn sandbox() -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "rtc02-file-identity-{}-{:?}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&root).unwrap();
-        root
+        let temp = std::env::temp_dir();
+        loop {
+            let id = SANDBOX_ID.fetch_add(1, Ordering::Relaxed);
+            let root = temp.join(format!(
+                "rtc02-file-identity-{}-{}-{id}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            match fs::create_dir(&root) {
+                Ok(()) => return root,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create unique file-identity sandbox: {error}"),
+            }
+        }
     }
 
     #[test]
@@ -265,6 +300,21 @@ mod tests {
             Some(&sha256_hex(&sha2::Sha256::digest(b"old"))),
         )
         .unwrap();
+        assert!(!path.exists());
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn deletion_rewinds_after_prior_hashing_on_the_same_handle() {
+        let root = sandbox();
+        let path = root.join("owned.txt");
+        fs::write(&path, b"verified content").unwrap();
+        let identity = inspect(&path, false).unwrap();
+        let mut verified = VerifiedFile::open(&path, false).unwrap();
+        let expected = verified.sha256().unwrap();
+
+        verified.mark_delete(&identity, Some(&expected)).unwrap();
+
         assert!(!path.exists());
         fs::remove_dir(root).unwrap();
     }

@@ -103,12 +103,21 @@ impl ImportEvent {
             } => (*job_id, *generation),
             Self::Prepared(request) => (request.job_id, request.generation),
             Self::History(_)
+            | Self::HistoryForDestination { .. }
+            | Self::HistoryScanCompleted { .. }
+            | Self::HistoryTreatmentRemoved { .. }
             | Self::ReplacementCleanups(_)
             | Self::Queue(_)
+            | Self::QueueForDestination { .. }
             | Self::QueueAdmission { .. }
             | Self::DuplicateImportFound(_)
             | Self::SourceSnapshotRecoveryInspected(_)
             | Self::SourceSnapshotRecoveryCompleted { .. } => (JobId(0), Generation::first()),
+            Self::HistoryDisplayNameUpdated { .. } => (JobId(0), Generation::first()),
+            Self::CascadeRemovalUpdated(view) => (view.operation.job_id, view.operation.generation),
+            Self::CascadeRemovalPreparationFailed { target, .. } => {
+                (target.job_id, target.generation)
+            }
             Self::Segment(segment) => (segment.job_id, segment.generation),
         }
     }

@@ -10,6 +10,21 @@ pub(in crate::archive) fn scan_live(
     dir: &Path,
     expected_job: JobId,
 ) -> Result<Vec<ArchiveEntry>, String> {
+    scan_live_with_alias_repair(dir, expected_job, true)
+}
+
+pub(in crate::archive) fn scan_live_read_only(
+    dir: &Path,
+    expected_job: JobId,
+) -> Result<Vec<ArchiveEntry>, String> {
+    scan_live_with_alias_repair(dir, expected_job, false)
+}
+
+fn scan_live_with_alias_repair(
+    dir: &Path,
+    expected_job: JobId,
+    repair_aliases: bool,
+) -> Result<Vec<ArchiveEntry>, String> {
     campaign_gate("recovery.before_scan_live", expected_job.0, 0, 0)?;
     if format!("{:032x}", expected_job.0)
         != dir
@@ -38,7 +53,7 @@ pub(in crate::archive) fn scan_live(
             let generation: Generation =
                 serde_json::from_value(serde_json::Value::from(generation_number))
                     .map_err(|error| format!("invalid live generation: {error}"))?;
-            read_verified_live_manifest(dir, expected_job, generation)?;
+            let manifest = read_verified_live_manifest(dir, expected_job, generation)?;
             verified.insert(generation_number);
             let complete =
                 committed_generation.is_some_and(|committed| generation_number <= committed);
@@ -46,7 +61,11 @@ pub(in crate::archive) fn scan_live(
                 job_id: expected_job,
                 generation,
                 complete,
-                source_sha256: String::new(),
+                source_sha256: manifest.mp3.sha256.clone(),
+                source_path: complete
+                    .then(|| dir.join(&manifest.mp3.path).to_string_lossy().into_owned()),
+                text_path: complete
+                    .then(|| dir.join(&manifest.text.path).to_string_lossy().into_owned()),
                 diagnostic: (!complete).then(|| {
                     "Recoverable: passage manifest exists but CURRENT did not commit it".into()
                 }),
@@ -64,8 +83,10 @@ pub(in crate::archive) fn scan_live(
         let record: LiveCompleteRecord =
             serde_json::from_slice(&fs::read(manifest_path).map_err(|error| error.to_string())?)
                 .map_err(|error| format!("StorageCorrupt: committed live manifest: {error}"))?;
-        reconcile_alias(dir, &record.text, "transcript.txt")?;
-        reconcile_alias(dir, &record.srt, "transcript.srt")?;
+        if repair_aliases {
+            reconcile_alias(dir, &record.text, "transcript.txt")?;
+            reconcile_alias(dir, &record.srt, "transcript.srt")?;
+        }
     }
     for item in fs::read_dir(dir).map_err(|error| error.to_string())? {
         let item = item.map_err(|error| error.to_string())?;
@@ -92,7 +113,8 @@ pub(in crate::archive) fn scan_live(
             }
             if !entries.iter().any(|entry| entry.generation == generation) {
                 entries.push(ArchiveEntry { job_id: expected_job, generation, complete: false,
-                    source_sha256: String::new(), diagnostic: Some("Recoverable: live passage was not atomically published; explicit resume or discard required".into()), export_basename: None, publication_recovery: false, strategy: legacy_transcription_strategy() });
+                    source_sha256: String::new(), source_path: None, text_path: None,
+                    diagnostic: Some("Recoverable: live passage was not atomically published; explicit resume or discard required".into()), export_basename: None, publication_recovery: false, strategy: legacy_transcription_strategy() });
             }
         }
     }

@@ -99,6 +99,7 @@ impl<P: ImportIoPort> ImportApplication<P> {
                 self.active = None;
                 self.stopping = None;
                 self.direct_live = false;
+                self.schedule_next_queue_intent()?;
             }
             ImportEvent::Diagnostic { notice, .. } => match notice {
                 DiagnosticNotice::ProgressStalled { phase, idle_ms } => {
@@ -355,6 +356,7 @@ impl<P: ImportIoPort> ImportApplication<P> {
                 self.direct_live = false;
                 self.request = None;
                 self.enqueue_capture_final(automatic_final)?;
+                self.schedule_next_queue_intent()?;
             }
             _ => unreachable!("live event group already selected"),
         }

@@ -1,6 +1,10 @@
 use crate::domain::{
     ComputeChoice, Generation, JobConfig, JobId, JobState, SegmentId, SourceRange,
 };
+pub use crate::{
+    application::ArchiveHistoryItem,
+    domain::{ImportQueueIntent, ImportQueueStatus},
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PortError {
@@ -227,6 +231,13 @@ pub struct ImportRequest {
     pub config: JobConfig,
 }
 
+impl ImportRequest {
+    /// Managed audio copies stay unbound until the user starts transcription.
+    pub fn is_model_unbound(&self) -> bool {
+        self.model_path.is_empty() && self.model_sha256 == [0; 32]
+    }
+}
+
 fn legacy_transcription_strategy() -> crate::parakeet_session::TranscriptionStrategy {
     crate::parakeet_session::TranscriptionStrategy::LegacyV1
 }
@@ -272,6 +283,61 @@ pub struct TreatmentIdentity {
 pub struct OperationIdentity {
     pub job_id: JobId,
     pub generation: Generation,
+}
+
+/// Explicit request to replace one verified treatment for the same audio.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ReprocessHistoryTreatment {
+    pub target: TreatmentIdentity,
+    pub expected_source_sha256: String,
+    pub request: ImportRequest,
+}
+
+/// Explicit request to make an independent managed copy of a history source.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DuplicateHistoryAudio {
+    pub source_job_id: JobId,
+    pub source_generation: Generation,
+    pub source_path: String,
+    pub expected_source_sha256: String,
+    pub request: ImportRequest,
+}
+
+/// A history row selected for a separately confirmed cascade removal.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CascadeRemovalRequest {
+    pub target: TreatmentIdentity,
+    pub expected_source_sha256: String,
+    pub source_path: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum CascadeRemovalStage {
+    AwaitingConfirmation,
+    Blocked,
+    InProgress,
+    Cancelled,
+    Abandoned,
+    Complete,
+}
+
+/// Durable operation projection. Paths are shown for review; they are not
+/// deletion authority without adapter-side identity revalidation.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CascadeRemovalView {
+    pub operation: OperationIdentity,
+    pub stage: CascadeRemovalStage,
+    pub original_path: Option<String>,
+    pub original_will_be_removed: bool,
+    #[serde(default)]
+    pub original_present: bool,
+    pub treatment_count: usize,
+    pub destinations: Vec<String>,
+    pub completed_targets: usize,
+    pub remaining_targets: usize,
+    #[serde(default)]
+    pub can_resume: bool,
+    pub reason: Option<String>,
 }
 
 /// A user-confirmed target selection; adapters resolve it to immutable
@@ -432,16 +498,11 @@ pub struct ParakeetCaptureView {
     pub requested_compute: Option<ComputeChoice>,
     /// Populated only by a runtime event that identifies the effective backend.
     pub effective_backend: Option<String>,
+    /// Exact GPU qualification forwarded for this launch, only when the runtime
+    /// event's CUDA ordinal matches that qualification.
+    pub effective_gpu_identity: Option<crate::gpu_inventory::GpuRuntimeIdentity>,
     pub automatic_final: Option<AutomaticFinalTranscriptionView>,
     pub automatic_final_identity: Option<(JobId, Generation)>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum ImportQueueStatus {
-    Queued,
-    AwaitingChoice,
-    Running,
-    Interrupted,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -470,6 +531,12 @@ pub struct ImportQueueEntry {
     pub sequence: u64,
     pub request: ImportRequest,
     pub status: ImportQueueStatus,
+    /// Missing on historical queue rows; those rows remain manual imports.
+    #[serde(default)]
+    pub intent: Option<ImportQueueIntent>,
+    /// Monotonic order in which calculation was requested or confirmed.
+    #[serde(default)]
+    pub intent_order: Option<u64>,
 }
 
 /// One durable source snapshot reservation shown by the explicit recovery flow.
@@ -529,9 +596,17 @@ pub enum ImportEffect {
     },
     StartAutomaticFinalTranscription(AutomaticFinalImport),
     Enqueue(ImportRequest),
+    EnqueueForTranscription(ImportRequest),
+    ReprocessHistoryTreatment(ReprocessHistoryTreatment),
+    DuplicateHistoryAudio(DuplicateHistoryAudio),
+    PrepareCascadeRemoval(CascadeRemovalRequest),
+    ConfirmCascadeRemoval(OperationIdentity),
+    CancelCascadeRemoval(OperationIdentity),
+    RetryCascadeRemoval(OperationIdentity),
     ConfirmDuplicateImport {
         prompt: Box<DuplicateImportPrompt>,
         choice: DuplicateImportChoice,
+        intent: Option<ImportQueueIntent>,
     },
     ReleaseSourceBinding {
         job_id: JobId,
@@ -545,6 +620,25 @@ pub enum ImportEffect {
         generation: Generation,
         destination: String,
     },
+    SetQueueIntent {
+        job_id: JobId,
+        generation: Generation,
+        destination: String,
+        intent: Option<ImportQueueIntent>,
+        /// Persist a selected request in the same queue record as its intent.
+        request: Option<ImportRequest>,
+    },
+    SuspendQueueIntent {
+        job_id: JobId,
+        generation: Generation,
+        destination: String,
+    },
+    SetQueueStatus {
+        job_id: JobId,
+        generation: Generation,
+        destination: String,
+        status: ImportQueueStatus,
+    },
     ProcessQueued(ImportRequest),
     ResumeInterrupted {
         previous: Box<ImportRequest>,
@@ -557,6 +651,13 @@ pub enum ImportEffect {
     StartWorker(ImportRequest),
     ScanHistory {
         destination: String,
+    },
+    SetHistoryDisplayName {
+        destination: String,
+        job_id: JobId,
+        generation: Generation,
+        source_sha256: String,
+        display_name: String,
     },
     ResumeReplacementCleanup {
         destination: String,
@@ -761,9 +862,15 @@ pub enum ImportEvent {
         generation: Generation,
     },
     Queue(Vec<ImportQueueEntry>),
+    QueueForDestination {
+        destination: String,
+        queue: Vec<ImportQueueEntry>,
+    },
     QueueAdmission {
         submitted_job_id: JobId,
         submitted_generation: Generation,
+        admitted_job_id: JobId,
+        admitted_generation: Generation,
         queue: Vec<ImportQueueEntry>,
     },
     SourceSnapshotRecoveryInspected(Vec<SourceSnapshotRecoveryCandidate>),
@@ -781,6 +888,32 @@ pub enum ImportEvent {
     },
     Prepared(ImportRequest),
     History(Vec<ArchiveHistoryItem>),
+    HistoryForDestination {
+        destination: String,
+        history: Vec<ArchiveHistoryItem>,
+    },
+    HistoryTreatmentRemoved {
+        destination: String,
+        job_id: JobId,
+        generation: Generation,
+    },
+    CascadeRemovalUpdated(CascadeRemovalView),
+    CascadeRemovalPreparationFailed {
+        target: TreatmentIdentity,
+        reason: String,
+    },
+    HistoryScanCompleted {
+        destination: String,
+        history: Vec<ArchiveHistoryItem>,
+    },
+    HistoryDisplayNameUpdated {
+        destination: String,
+        job_id: JobId,
+        generation: Generation,
+        source_sha256: String,
+        display_name: String,
+        result: Result<(), String>,
+    },
     ReplacementCleanups(Vec<ReplacementCleanupInfo>),
     Ready {
         job_id: JobId,
@@ -838,16 +971,6 @@ pub enum ImportEvent {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct ArchiveHistoryItem {
-    pub job_id: JobId,
-    pub generation: Generation,
-    pub complete: bool,
-    pub source_sha256: String,
-    pub diagnostic: Option<String>,
-    pub live_recovery: Option<LiveRecoveryInfo>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ReplacementCleanupInfo {
     pub cleanup_id: String,
     pub successor: TreatmentIdentity,
@@ -870,4 +993,12 @@ pub struct LiveRecoveryInfo {
 pub trait ImportIoPort {
     fn submit(&mut self, effect: ImportEffect) -> Result<(), PortError>;
     fn poll(&mut self) -> Result<Option<ImportEvent>, PortError>;
+}
+
+pub trait FolderOpenerPort: Send + Sync {
+    fn open_folder(&self, path: &str) -> Result<(), String>;
+
+    fn open_audio_file(&self, _path: &str, _expected_sha256: &str) -> Result<(), String> {
+        Err("Ouverture de fichier audio indisponible.".into())
+    }
 }

@@ -11,6 +11,7 @@ pub mod microphone_probe;
 pub mod model_catalog;
 #[cfg(any(feature = "native-tests", test))]
 mod native_timing;
+pub mod open_folder;
 pub mod parakeet_audio;
 pub mod parakeet_document;
 pub mod parakeet_import;
@@ -20,9 +21,12 @@ pub mod path_settings;
 pub mod queue_store;
 pub mod recovery;
 pub mod source_binding;
+mod source_provenance;
 pub mod staging;
 pub mod supervisor;
 pub mod vad;
+#[cfg(windows)]
+pub mod windows_audio_drop;
 #[cfg(windows)]
 mod windows_file_identity;
 pub mod worker_ipc;

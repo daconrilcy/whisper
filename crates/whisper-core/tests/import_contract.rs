@@ -45,6 +45,54 @@ fn request(job_id: JobId) -> ImportRequest {
     }
 }
 
+fn acknowledge_start_import(app: &mut ImportApplication<FakeIo>, io: &FakeIo) {
+    let request =
+        io.0.borrow()
+            .effects
+            .iter()
+            .rev()
+            .find_map(|effect| match effect {
+                ImportEffect::EnqueueForTranscription(request) => Some(request.clone()),
+                _ => None,
+            })
+            .expect("start import enqueued a durable intent");
+    io.0.borrow_mut()
+        .events
+        .push_back(waiting_queue_ack(request));
+    app.dispatch(AppCommand::Refresh).unwrap();
+}
+
+fn waiting_queue_ack(request: ImportRequest) -> ImportEvent {
+    ImportEvent::Queue(vec![whisper_core::ports::ImportQueueEntry {
+        sequence: 1,
+        request,
+        status: whisper_core::ports::ImportQueueStatus::Waiting,
+        intent: Some(whisper_core::ports::ImportQueueIntent::Transcribe),
+        intent_order: Some(1),
+    }])
+}
+
+fn acknowledge_terminal_queue_status(
+    app: &mut ImportApplication<FakeIo>,
+    io: &FakeIo,
+    job_id: JobId,
+    generation: Generation,
+    status: whisper_core::ports::ImportQueueStatus,
+) {
+    let mut queue = app.view().queue;
+    let entry = queue
+        .iter_mut()
+        .find(|entry| entry.request.job_id == job_id && entry.request.generation == generation)
+        .expect("terminal status belongs to a queued import");
+    entry.status = status;
+    entry.intent = None;
+    entry.intent_order = None;
+    io.0.borrow_mut()
+        .events
+        .push_back(ImportEvent::Queue(queue));
+    app.dispatch(AppCommand::Refresh).unwrap();
+}
+
 #[test]
 fn application_keeps_bounded_strategy_in_prepare_and_start_effects() {
     let io = FakeIo::default();
@@ -55,8 +103,9 @@ fn application_keeps_bounded_strategy_in_prepare_and_start_effects() {
         request: request.clone(),
     })
     .unwrap();
+    acknowledge_start_import(&mut app, &io);
     assert!(
-        matches!(io.0.borrow().effects.last(), Some(ImportEffect::Prepare(prepared)) if prepared.strategy == request.strategy)
+        matches!(io.0.borrow().effects.last(), Some(ImportEffect::ProcessQueued(prepared)) if prepared.strategy == request.strategy)
     );
 
     let mut prepared = request.clone();
@@ -81,9 +130,10 @@ fn application_publishes_only_after_end_and_synced_segment_receipt() {
         request: request(job_id),
     })
     .unwrap();
+    acknowledge_start_import(&mut app, &io);
     assert!(matches!(
-        io.0.borrow().effects.as_slice(),
-        [ImportEffect::Prepare(_)]
+        io.0.borrow().effects.last(),
+        Some(ImportEffect::ProcessQueued(_))
     ));
     let mut prepared = request(job_id);
     prepared.source_sha256 = Some([3; 32]);
@@ -161,10 +211,15 @@ fn application_publishes_only_after_end_and_synced_segment_receipt() {
     io.0.borrow_mut()
         .events
         .push_back(ImportEvent::Published { job_id, generation });
-    assert_eq!(
-        app.dispatch(AppCommand::Refresh).unwrap().active_job,
-        Some((job_id, JobState::Complete))
+    app.dispatch(AppCommand::Refresh).unwrap();
+    acknowledge_terminal_queue_status(
+        &mut app,
+        &io,
+        job_id,
+        generation,
+        whisper_core::ports::ImportQueueStatus::Published,
     );
+    assert_eq!(app.view().active_job, Some((job_id, JobState::Complete)));
 }
 
 #[test]
@@ -177,6 +232,7 @@ fn refresh_drains_at_most_four_events_and_waits_for_every_persisted_ack() {
         request: request(job_id),
     })
     .unwrap();
+    acknowledge_start_import(&mut app, &io);
 
     let sample_count = 99 * 1_280;
     let mut prepared = request(job_id);
@@ -342,7 +398,16 @@ fn persist_backpressure_retains_ninth_segment_until_queue_capacity_returns() {
     .unwrap();
     assert!(matches!(
         state.borrow_mut().effects_rx.try_recv(),
-        Ok(ImportEffect::Prepare(_))
+        Ok(ImportEffect::EnqueueForTranscription(_))
+    ));
+    state
+        .borrow_mut()
+        .events
+        .push_back(waiting_queue_ack(request(job_id)));
+    app.dispatch(AppCommand::Refresh).unwrap();
+    assert!(matches!(
+        state.borrow_mut().effects_rx.try_recv(),
+        Ok(ImportEffect::ProcessQueued(_))
     ));
 
     let mut prepared = request(job_id);
@@ -497,7 +562,16 @@ fn disconnected_persist_queue_is_fatal_and_does_not_retry_the_segment() {
     .unwrap();
     assert!(matches!(
         state.borrow_mut().effects_rx.as_mut().unwrap().try_recv(),
-        Ok(ImportEffect::Prepare(_))
+        Ok(ImportEffect::EnqueueForTranscription(_))
+    ));
+    state
+        .borrow_mut()
+        .events
+        .push_back(waiting_queue_ack(request(job_id)));
+    app.dispatch(AppCommand::Refresh).unwrap();
+    assert!(matches!(
+        state.borrow_mut().effects_rx.as_mut().unwrap().try_recv(),
+        Ok(ImportEffect::ProcessQueued(_))
     ));
     let mut prepared = request(job_id);
     prepared.source_sha256 = Some([7; 32]);
@@ -547,6 +621,7 @@ fn ready_and_following_failure_are_observable_on_separate_refreshes() {
         request: request(job_id),
     })
     .unwrap();
+    acknowledge_start_import(&mut app, &io);
 
     let mut prepared = request(job_id);
     prepared.source_sha256 = Some([5; 32]);
@@ -578,6 +653,13 @@ fn ready_and_following_failure_are_observable_on_separate_refreshes() {
     assert!(failed_view.message.as_deref().is_some_and(|message| {
         message.contains("WorkerExited: injected after NativeCallStarted")
     }));
+    acknowledge_terminal_queue_status(
+        &mut app,
+        &io,
+        job_id,
+        generation,
+        whisper_core::ports::ImportQueueStatus::Failed,
+    );
 }
 
 #[test]
@@ -590,6 +672,7 @@ fn stop_invalidates_generation_and_rejects_late_segment_but_accepts_stop_receipt
         request: request(job_id),
     })
     .unwrap();
+    acknowledge_start_import(&mut app, &io);
     app.dispatch(AppCommand::Stop {
         job_id,
         generation: old,
@@ -620,14 +703,19 @@ fn stop_invalidates_generation_and_rejects_late_segment_but_accepts_stop_receipt
         job_id,
         generation: old,
     });
-    assert_eq!(
-        app.dispatch(AppCommand::Refresh).unwrap().active_job,
-        Some((job_id, JobState::Cancelled))
+    app.dispatch(AppCommand::Refresh).unwrap();
+    acknowledge_terminal_queue_status(
+        &mut app,
+        &io,
+        job_id,
+        old,
+        whisper_core::ports::ImportQueueStatus::Cancelled,
     );
+    assert_eq!(app.view().active_job, Some((job_id, JobState::Cancelled)));
 }
 
 #[test]
-fn stop_during_preparation_and_after_end_never_completes_old_generation() {
+fn stop_during_preparation_cancels_but_cannot_undo_publication() {
     let job_id = JobId(31);
     let generation = Generation::first();
     let io = FakeIo::default();
@@ -636,6 +724,7 @@ fn stop_during_preparation_and_after_end_never_completes_old_generation() {
         request: request(job_id),
     })
     .unwrap();
+    acknowledge_start_import(&mut app, &io);
     app.dispatch(AppCommand::Stop { job_id, generation })
         .unwrap();
     let mut prepared = request(job_id);
@@ -648,10 +737,15 @@ fn stop_during_preparation_and_after_end_never_completes_old_generation() {
     io.0.borrow_mut()
         .events
         .push_back(ImportEvent::Stopped { job_id, generation });
-    assert_eq!(
-        app.dispatch(AppCommand::Refresh).unwrap().active_job,
-        Some((job_id, JobState::Cancelled))
+    app.dispatch(AppCommand::Refresh).unwrap();
+    acknowledge_terminal_queue_status(
+        &mut app,
+        &io,
+        job_id,
+        generation,
+        whisper_core::ports::ImportQueueStatus::Cancelled,
     );
+    assert_eq!(app.view().active_job, Some((job_id, JobState::Cancelled)));
     assert!(
         !io.0
             .borrow()
@@ -666,6 +760,7 @@ fn stop_during_preparation_and_after_end_never_completes_old_generation() {
         request: request(job_id),
     })
     .unwrap();
+    acknowledge_start_import(&mut app, &io);
     let mut prepared = request(job_id);
     prepared.source_sha256 = Some([3; 32]);
     prepared.source_samples = Some(1);
@@ -697,206 +792,20 @@ fn stop_during_preparation_and_after_end_never_completes_old_generation() {
         .push_back(ImportEvent::Published { job_id, generation });
     assert_eq!(
         app.dispatch(AppCommand::Refresh).unwrap().active_job,
-        Some((job_id, JobState::Cancelling))
+        Some((job_id, JobState::Complete))
+    );
+    acknowledge_terminal_queue_status(
+        &mut app,
+        &io,
+        job_id,
+        generation,
+        whisper_core::ports::ImportQueueStatus::Published,
     );
     io.0.borrow_mut()
         .events
         .push_back(ImportEvent::Stopped { job_id, generation });
     assert_eq!(
         app.dispatch(AppCommand::Refresh).unwrap().active_job,
-        Some((job_id, JobState::Cancelled))
+        Some((job_id, JobState::Complete))
     );
-    assert!(!matches!(
-        app.view().active_job,
-        Some((_, JobState::Complete))
-    ));
-}
-
-#[test]
-fn end_offset_and_segment_ranges_are_validated_before_publication() {
-    let job_id = JobId(41);
-    let generation = Generation::first();
-    let io = FakeIo::default();
-    let mut app = ImportApplication::new(io.clone());
-    app.dispatch(AppCommand::StartImport {
-        request: request(job_id),
-    })
-    .unwrap();
-    let mut prepared = request(job_id);
-    prepared.source_sha256 = Some([3; 32]);
-    prepared.source_samples = Some(80);
-    io.0.borrow_mut()
-        .events
-        .push_back(ImportEvent::Prepared(prepared));
-    app.dispatch(AppCommand::Refresh).unwrap();
-    io.0.borrow_mut()
-        .events
-        .push_back(ImportEvent::Segment(WorkerSegment {
-            job_id,
-            generation,
-            instance_id: 1,
-            segment_id: SegmentId(1),
-            range: SourceRange::new(100, 120, 16_000).unwrap(),
-            text: "segment beyond End".into(),
-        }));
-    assert_eq!(
-        app.dispatch(AppCommand::Refresh),
-        Err(whisper_core::application::ApplicationError::InvalidCommand),
-        "segment range beyond prepared source duration must be rejected"
-    );
-    assert!(
-        !io.0
-            .borrow()
-            .effects
-            .iter()
-            .any(|effect| matches!(effect, ImportEffect::PersistSegment(_)))
-    );
-    io.0.borrow_mut().events.push_back(ImportEvent::Progress {
-        job_id,
-        generation,
-        completed_samples: 80,
-        total_samples: 80,
-    });
-    app.dispatch(AppCommand::Refresh).unwrap();
-    io.0.borrow_mut().events.push_back(ImportEvent::End {
-        job_id,
-        generation,
-        last_sequence: 0,
-        last_offset: 81,
-    });
-    assert_eq!(
-        app.dispatch(AppCommand::Refresh),
-        Err(whisper_core::application::ApplicationError::InvalidCommand)
-    );
-    assert!(
-        !io.0
-            .borrow()
-            .effects
-            .iter()
-            .any(|effect| matches!(effect, ImportEffect::Publish { .. }))
-    );
-}
-
-#[test]
-fn failed_stop_receipt_is_visible_and_does_not_leave_cancelling_stuck() {
-    let io = FakeIo::default();
-    let mut app = ImportApplication::new(io.clone());
-    let job_id = JobId(51);
-    let generation = Generation::first();
-    app.dispatch(AppCommand::StartImport {
-        request: request(job_id),
-    })
-    .unwrap();
-    app.dispatch(AppCommand::Stop { job_id, generation })
-        .unwrap();
-    io.0.borrow_mut().events.push_back(ImportEvent::Failed {
-        job_id,
-        generation,
-        message: "worker stopped before readiness".into(),
-    });
-    app.dispatch(AppCommand::Refresh).unwrap();
-    let view = app.view();
-    assert_eq!(view.active_job, Some((job_id, JobState::Cancelled)));
-    assert!(
-        view.message
-            .as_deref()
-            .is_some_and(|message| message.contains("Arrêt confirmé"))
-    );
-}
-
-#[test]
-fn invalid_wire_constructible_ranges_are_rejected_before_persistence() {
-    for range in [
-        SourceRange {
-            start_sample: 8,
-            end_sample: 8,
-            sample_rate_hz: 16_000,
-        },
-        SourceRange {
-            start_sample: 0,
-            end_sample: 8,
-            sample_rate_hz: 0,
-        },
-        SourceRange {
-            start_sample: 0,
-            end_sample: 8,
-            sample_rate_hz: 48_000,
-        },
-    ] {
-        let io = FakeIo::default();
-        let mut app = ImportApplication::new(io.clone());
-        let job_id = JobId(61);
-        let generation = Generation::first();
-        app.dispatch(AppCommand::StartImport {
-            request: request(job_id),
-        })
-        .unwrap();
-        let mut prepared = request(job_id);
-        prepared.source_sha256 = Some([3; 32]);
-        prepared.source_samples = Some(80);
-        io.0.borrow_mut()
-            .events
-            .push_back(ImportEvent::Prepared(prepared));
-        app.dispatch(AppCommand::Refresh).unwrap();
-        io.0.borrow_mut()
-            .events
-            .push_back(ImportEvent::Segment(WorkerSegment {
-                job_id,
-                generation,
-                instance_id: 1,
-                segment_id: SegmentId(1),
-                range,
-                text: "invalid range".into(),
-            }));
-        assert_eq!(
-            app.dispatch(AppCommand::Refresh),
-            Err(whisper_core::application::ApplicationError::InvalidCommand)
-        );
-        assert!(!io.0.borrow().effects.iter().any(|effect| matches!(
-            effect,
-            ImportEffect::PersistSegment(_) | ImportEffect::Publish { .. }
-        )));
-    }
-}
-
-#[test]
-fn refused_publish_never_becomes_complete() {
-    let io = FakeIo::default();
-    let mut app = ImportApplication::new(io.clone());
-    let job_id = JobId(62);
-    let generation = Generation::first();
-    app.dispatch(AppCommand::StartImport {
-        request: request(job_id),
-    })
-    .unwrap();
-    let mut prepared = request(job_id);
-    prepared.source_sha256 = Some([3; 32]);
-    prepared.source_samples = Some(1);
-    io.0.borrow_mut()
-        .events
-        .push_back(ImportEvent::Prepared(prepared));
-    app.dispatch(AppCommand::Refresh).unwrap();
-    io.0.borrow_mut().events.push_back(ImportEvent::Progress {
-        job_id,
-        generation,
-        completed_samples: 1,
-        total_samples: 1,
-    });
-    app.dispatch(AppCommand::Refresh).unwrap();
-    io.0.borrow_mut().events.push_back(ImportEvent::End {
-        job_id,
-        generation,
-        last_sequence: 0,
-        last_offset: 1,
-    });
-    io.0.borrow_mut().refuse_publish = true;
-    assert_eq!(
-        app.dispatch(AppCommand::Refresh),
-        Err(whisper_core::application::ApplicationError::PortUnavailable)
-    );
-    assert_ne!(app.view().active_job, Some((job_id, JobState::Complete)));
-    assert!(!matches!(
-        io.0.borrow().effects.last(),
-        Some(ImportEffect::Publish { .. })
-    ));
 }

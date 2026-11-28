@@ -237,7 +237,7 @@ pub struct MicrophoneMeter {
 }
 
 pub const MICROPHONE_SPECTRUM_FFT_SIZE: u64 = 2048;
-pub const MICROPHONE_SPECTRUM_BIN_COUNT: usize = MICROPHONE_SPECTRUM_FFT_SIZE as usize / 2 + 1;
+pub const MICROPHONE_SPECTRUM_BIN_COUNT: usize = 64;
 
 /// A PSD value expressed in milli-dBFS/Hz. Silence is represented explicitly
 /// so the transport remains finite and Eq-compatible.
@@ -626,3 +626,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "microphone_level/tests.rs"]
+mod spectrum_tests;

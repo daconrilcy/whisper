@@ -2,7 +2,7 @@ use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 use whisper_core::{
     AppCommand, Application, ComputeChoice, Generation, ImportApplication, ImportEffect,
     ImportEvent, ImportIoPort, ImportRequest, JobConfig, JobId, LanguageChoice,
-    ports::{ImportQueueEntry, ImportQueueStatus, PortError},
+    ports::{ImportQueueEntry, ImportQueueIntent, ImportQueueStatus, PortError},
 };
 
 #[derive(Default)]
@@ -59,6 +59,8 @@ fn admission_and_restoration_never_start_a_worker_without_user_choice() {
             sequence: 1,
             request: queued.clone(),
             status: ImportQueueStatus::AwaitingChoice,
+            intent: None,
+            intent_order: None,
         }]));
     let view = app.dispatch(AppCommand::Refresh).unwrap();
     assert_eq!(view.queue.len(), 1);
@@ -70,6 +72,23 @@ fn admission_and_restoration_never_start_a_worker_without_user_choice() {
 
     app.dispatch(AppCommand::ProcessQueued { request: queued })
         .unwrap();
+    assert!(matches!(
+        io.0.borrow().effects.last(),
+        Some(ImportEffect::SetQueueIntent {
+            intent: Some(ImportQueueIntent::Transcribe),
+            ..
+        })
+    ));
+    io.0.borrow_mut()
+        .events
+        .push_back(ImportEvent::Queue(vec![ImportQueueEntry {
+            sequence: 1,
+            request: request(),
+            status: ImportQueueStatus::Waiting,
+            intent: Some(ImportQueueIntent::Transcribe),
+            intent_order: Some(1),
+        }]));
+    app.dispatch(AppCommand::Refresh).unwrap();
     assert!(matches!(
         io.0.borrow().effects.last(),
         Some(ImportEffect::ProcessQueued(_))
@@ -95,6 +114,8 @@ fn enqueue_is_acknowledged_only_after_the_durable_queue_event() {
             sequence: 1,
             request: queued,
             status: ImportQueueStatus::Queued,
+            intent: None,
+            intent_order: None,
         }]));
     let acknowledged = app.dispatch(AppCommand::Refresh).unwrap();
     assert_eq!(acknowledged.queue.len(), 1);
@@ -103,7 +124,7 @@ fn enqueue_is_acknowledged_only_after_the_durable_queue_event() {
             .message
             .as_deref()
             .unwrap()
-            .contains("file durable")
+            .contains("File durable")
     );
     assert!(
         io.0.borrow()
@@ -135,10 +156,43 @@ fn interrupted_resume_requires_an_explicit_command_and_advances_generation() {
     let io = Fake::default();
     let mut app = ImportApplication::new(io.clone());
     let previous = request();
+    io.0.borrow_mut()
+        .events
+        .push_back(ImportEvent::Queue(vec![ImportQueueEntry {
+            sequence: 1,
+            request: previous.clone(),
+            status: ImportQueueStatus::Interrupted,
+            intent: None,
+            intent_order: None,
+        }]));
+    app.dispatch(AppCommand::Refresh).unwrap();
     app.dispatch(AppCommand::ResumeInterrupted {
         request: previous.clone(),
     })
     .unwrap();
+    assert!(matches!(
+        io.0.borrow().effects.as_slice(),
+        [ImportEffect::SetQueueIntent {
+            job_id,
+            generation,
+            intent: Some(ImportQueueIntent::ResumeInterrupted { generation: next }),
+            ..
+        }] if *job_id == previous.job_id
+            && *generation == previous.generation
+            && *next == previous.generation.next().unwrap()
+    ));
+    io.0.borrow_mut()
+        .events
+        .push_back(ImportEvent::Queue(vec![ImportQueueEntry {
+            sequence: 1,
+            request: previous.clone(),
+            status: ImportQueueStatus::Waiting,
+            intent: Some(ImportQueueIntent::ResumeInterrupted {
+                generation: previous.generation.next().unwrap(),
+            }),
+            intent_order: Some(1),
+        }]));
+    app.dispatch(AppCommand::Refresh).unwrap();
     let effects = io.0.borrow().effects.clone();
     let Some(ImportEffect::ResumeInterrupted {
         previous: actual,
@@ -150,5 +204,15 @@ fn interrupted_resume_requires_an_explicit_command_and_advances_generation() {
     assert_eq!(actual.as_ref(), &previous);
     assert_eq!(resumed.job_id, previous.job_id);
     assert_eq!(resumed.generation, previous.generation.next().unwrap());
-    assert_eq!(effects.len(), 1);
+    assert_eq!(effects.len(), 2);
+    assert!(matches!(
+        effects.as_slice(),
+        [
+            ImportEffect::SetQueueIntent {
+                intent: Some(ImportQueueIntent::ResumeInterrupted { .. }),
+                ..
+            },
+            ImportEffect::ResumeInterrupted { .. }
+        ]
+    ));
 }

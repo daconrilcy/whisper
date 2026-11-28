@@ -74,8 +74,14 @@ fn direct_capture_publishes_frequency_spectrum_without_changing_wav_audio() {
         .max_by_key(|(_, value)| *value)
         .unwrap()
         .0;
-    let hz = peak as f64 * f64::from(spectrum.sample_rate_hz) / 2048.0;
-    assert!((hz - 500.0).abs() < 10.0, "expected 500 Hz, got {hz} Hz");
+    assert_eq!(spectrum.pre_gain.len(), 64);
+    let band_width_hz = f64::from(spectrum.sample_rate_hz) / 2.0 / spectrum.pre_gain.len() as f64;
+    let band_start_hz = peak as f64 * band_width_hz;
+    assert!(
+        (band_start_hz..band_start_hz + band_width_hz).contains(&500.0),
+        "expected 500 Hz in band {peak} ({band_start_hz}..{} Hz)",
+        band_start_hz + band_width_hz
+    );
     let baseline_dir = directory.join("without-probe");
     std::fs::create_dir_all(&baseline_dir).unwrap();
     let mut baseline_request = startup_request(&baseline_dir, ComputeChoice::Cpu);

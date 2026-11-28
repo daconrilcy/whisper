@@ -2,7 +2,7 @@ use whisper_core::{
     model_catalog::ModelId,
     path_settings::{
         LegacyModelPath, ModelPreferenceAcknowledgement, ModelPreferencePort,
-        ModelPreferenceSaveStatus, ModelPreferenceSnapshot, ModelPreferencesApp,
+        ModelPreferenceSaveStatus, ModelPreferenceSnapshot, ModelPreferencesApp, PreferenceOrigin,
         StartupComputePreference,
     },
 };
@@ -22,13 +22,17 @@ impl ModelPreferencePort for MemoryPreferences {
         &mut self,
         revision: u64,
         preferred_model: Option<ModelId>,
+        model_origin: PreferenceOrigin,
         startup_compute: StartupComputePreference,
+        compute_origin: PreferenceOrigin,
     ) -> ModelPreferenceAcknowledgement {
         if !self.fail {
             self.snapshot = Some(ModelPreferenceSnapshot {
                 revision,
                 preferred_model,
+                model_origin,
                 startup_compute,
+                compute_origin,
                 legacy_model_path: LegacyModelPath::None,
             });
         }
@@ -48,22 +52,27 @@ impl ModelPreferencePort for MemoryPreferences {
 }
 
 #[test]
-fn turbo_is_default_and_user_model_and_auto_preferences_are_saved_with_revisions() {
+fn missing_preferences_default_independently_and_explicit_choices_are_saved() {
     let port = MemoryPreferences {
         snapshot: None,
         fail: false,
         wrong_ack: false,
     };
     let mut app = ModelPreferencesApp::new(Box::new(port)).unwrap();
-    assert_eq!(app.preferred_model, Some(ModelId::WhisperLargeV3Turbo));
-    assert_eq!(app.startup_compute, StartupComputePreference::FollowProbe);
+    assert_eq!(app.preferred_model, None);
+    assert_eq!(app.model_origin, PreferenceOrigin::Default);
+    assert_eq!(app.startup_compute, StartupComputePreference::Auto);
+    assert_eq!(app.compute_origin, PreferenceOrigin::Default);
 
-    app.choose_startup_compute(StartupComputePreference::Auto);
+    app.choose_startup_compute(StartupComputePreference::Gpu);
     assert_eq!(
         app.save_status(),
         Some(&ModelPreferenceSaveStatus::Saved { revision: 1 })
     );
     app.choose_model(ModelId::ParakeetTdt06BV3);
+    assert_eq!(app.model_origin, PreferenceOrigin::Explicit);
+    assert_eq!(app.compute_origin, PreferenceOrigin::Explicit);
+    assert_eq!(app.startup_compute, StartupComputePreference::Gpu);
     assert_eq!(
         app.save_status(),
         Some(&ModelPreferenceSaveStatus::Saved { revision: 2 })
@@ -104,7 +113,9 @@ fn unknown_v1_model_path_is_preserved_as_a_diagnostic() {
         snapshot: Some(ModelPreferenceSnapshot {
             revision: 0,
             preferred_model: None,
+            model_origin: PreferenceOrigin::Legacy,
             startup_compute: StartupComputePreference::FollowProbe,
+            compute_origin: PreferenceOrigin::Legacy,
             legacy_model_path: LegacyModelPath::Unknown("C:\\unknown\\model.bin".into()),
         }),
         fail: false,

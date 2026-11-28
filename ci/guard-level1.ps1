@@ -32,18 +32,18 @@ $script:authorizedDualParakeetCpuWorkerSha256 = $null
 $script:authorizedDualCpuRuntimeSha256 = $null
 $script:authorizedDualBootstrapAssetSha256 = @{}
 
-function Assert-DedicatedWorktree([string]$WorkingDirectory, [string]$RepositoryRoot) {
+function Assert-CampaignRepository([string]$WorkingDirectory, [string]$RepositoryRoot) {
     $mainRoot = [IO.Path]::GetFullPath('C:/dev/whisper').TrimEnd('\', '/')
     foreach ($path in @($WorkingDirectory, $RepositoryRoot)) {
         $full = [IO.Path]::GetFullPath($path).TrimEnd('\', '/')
-        if ($full.Equals($mainRoot, [StringComparison]::OrdinalIgnoreCase)) {
-            throw 'Campaign refused in the main repository root C:/dev/whisper; use a dedicated worktree.'
+        if (-not $full.Equals($mainRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Campaign requires repository and working directory C:/dev/whisper.'
         }
     }
 }
 
-# Reject both a main-root cwd and a main-checkout script before campaign side effects.
-Assert-DedicatedWorktree (Get-Location).ProviderPath (Join-Path $PSScriptRoot '..')
+# Check both paths before any campaign side effects.
+Assert-CampaignRepository (Get-Location).ProviderPath (Join-Path $PSScriptRoot '..')
 
 function Convert-CargoArgsJson([string]$Json) {
     $parsed = ConvertFrom-Json -InputObject $Json
@@ -67,6 +67,16 @@ $allowedUnsetPatterns = @('^CUDA_PATH$', '^CUDA_PATH_V.*$', '^GGML_.*$', '^WHISP
 $script:cargoProcessLaunchCount = 0
 # A scoped package invocation is allowed only through its registered canonical lot root.
 $script:packageSetPolicies = @{
+    'target/parakeet-tests/ui-transcriber-impl' = @(
+        'whisper-core',
+        'whisper-adapters',
+        'whisper-desktop',
+        'whisper-bootstrap',
+        'whisper-worker-common',
+        'whisper-worker-cpu',
+        'whisper-worker-parakeet-cpu',
+        'whisper-worker-gpu'
+    )
     'target/parakeet-tests/garde-n1-paquets-20261112' = @(
         'whisper-core',
         'whisper-adapters',
@@ -75,6 +85,12 @@ $script:packageSetPolicies = @{
         'whisper-worker-common',
         'whisper-worker-parakeet-cpu'
     )
+}
+$script:standaloneManifestPolicies = @{
+    'target/parakeet-tests/ui-transcriber-impl' = [pscustomobject]@{
+        Manifest = 'spikes/ui-drop-harness/Cargo.toml'
+        Package = 'ui-drop-harness'
+    }
 }
 $resumeImportProfiles = [Collections.Generic.List[string]]::new()
 $resumeImportProfiles.Add((ConvertTo-Json -InputObject ([string[]]@('fmt','--check')) -Compress))
@@ -128,9 +144,21 @@ foreach ($argument in @('--all-targets','--message-format=json','--','-W','clipp
     $clippyCorrectionsProfile.Add($argument)
 }
 $clippyCorrectionsProfiles.Add([string[]]$clippyCorrectionsProfile.ToArray())
+$uiTranscriberCommandMatrix = @($clippyCorrectionsProfiles) + @(
+    ,@('test')
+    ,@('test','-p','whisper-desktop')
+    ,@('build','-p','whisper-desktop')
+    ,@('build','-p','whisper-desktop','--features','personal-install')
+    ,@('test','-p','whisper-desktop','--features','personal-install')
+)
+$uiTranscriberProfiles = @(
+    $uiTranscriberCommandMatrix | ForEach-Object { ConvertTo-Json -InputObject ([string[]]$_) -Compress }
+    ConvertTo-Json -InputObject ([string[]]@('build','--manifest-path','spikes/ui-drop-harness/Cargo.toml','-p','ui-drop-harness')) -Compress
+)
 $script:cargoInvocationPolicies = @{
     'target/parakeet-tests/refacto-reprise-import' = [string[]]$resumeImportProfiles.ToArray()
     'target/parakeet-tests/clippy-corrections-suivantes-20261113' = [string[]]@($clippyCorrectionsProfiles | ForEach-Object { ConvertTo-Json -InputObject ([string[]]$_) -Compress })
+    'target/parakeet-tests/ui-transcriber-impl' = [string[]]$uiTranscriberProfiles
 }
 
 $cpuDistributionRoot = 'target/parakeet-tests/cpu-distribution-x64-20261115'
@@ -429,7 +457,7 @@ function Assert-AllowedFeatures([string[]]$Values, [bool]$Release) {
 
 function Get-WorkspaceMembers([string[]]$Members) { return @($Members) }
 
-function Test-CargoArguments([string[]]$CommandTokens, [string[]]$Members, [switch]$SkipMemberValidation) {
+function Test-CargoArguments([string[]]$CommandTokens, [string[]]$Members, [switch]$SkipMemberValidation, [switch]$SkipManifestExistenceValidation) {
     if ($CommandTokens.Count -lt 1) { throw 'A Cargo command is required.' }
     if ($CommandTokens[0] -ceq 'fetch') {
         if ($CommandTokens.Count -ne 2 -or $CommandTokens[1] -cne '--locked') {
@@ -473,6 +501,7 @@ function Test-CargoArguments([string[]]$CommandTokens, [string[]]$Members, [swit
     $exact = $false
     $testFilter = $null
     $testTarget = $null
+    $manifestPath = $null
     $libSelection = $false
     $noFailFast = $false
     for ($i = 1; $i -lt $normalizedArgs.Count; $i++) {
@@ -509,7 +538,8 @@ function Test-CargoArguments([string[]]$CommandTokens, [string[]]$Members, [swit
             $candidateManifest = if ([IO.Path]::IsPathRooted($manifestPath)) { Get-FullPath $manifestPath } else { Get-FullPath (Join-Path $repo $manifestPath) }
             if (-not (Test-InRoot $candidateManifest $repo) -or [IO.Path]::GetFileName($candidateManifest) -cne 'Cargo.toml') { throw '--manifest-path must select Cargo.toml inside the worktree.' }
             Assert-NoReparseChain $candidateManifest 'manifest path'
-            if (-not (Test-Path -LiteralPath $candidateManifest -PathType Leaf)) { throw '--manifest-path does not exist inside the worktree.' }
+            if (-not $SkipManifestExistenceValidation -and -not (Test-Path -LiteralPath $candidateManifest -PathType Leaf)) { throw '--manifest-path does not exist inside the worktree.' }
+            $manifestPath = Get-FullPath $candidateManifest
             continue
         }
         if ($arg -eq '--workspace') {
@@ -624,7 +654,7 @@ function Test-CargoArguments([string[]]$CommandTokens, [string[]]$Members, [swit
     $result.Add('--offline')
     $result.Add('--locked')
     for ($resultIndex = 1; $resultIndex -lt $normalizedArgs.Count; $resultIndex++) { $result.Add($normalizedArgs[$resultIndex]) }
-    return [pscustomobject]@{ Args = @($result.ToArray()); Category = $category }
+    return [pscustomobject]@{ Args = @($result.ToArray()); Category = $category; ManifestPath = $manifestPath }
 }
 
 function Get-CargoPackageScope([string[]]$Arguments) {
@@ -641,6 +671,29 @@ function Get-CargoPackageScope([string[]]$Arguments) {
         if ($arg -cmatch '^-p(.+)$') { $packages.Add($Matches[1]) }
     }
     return [pscustomobject]@{ Packages=@($packages.ToArray()); Workspace=$workspace }
+}
+
+function Get-CargoManifestArgument([string[]]$Arguments) {
+    for ($i = 1; $i -lt $Arguments.Count; $i++) {
+        if ($Arguments[$i] -ceq '--manifest-path') {
+            if (($i + 1) -ge $Arguments.Count) { throw '--manifest-path requires a path.' }
+            $path = $Arguments[$i + 1]
+            if ([IO.Path]::IsPathRooted($path)) { return Get-FullPath $path }
+            return Get-FullPath (Join-Path $repo $path)
+        }
+    }
+    return $null
+}
+
+function Get-GuardedMetadataArguments($Prechecked, [string]$TargetRoot, [bool]$UseConfigTarget) {
+    $arguments = [Collections.Generic.List[string]]::new()
+    foreach ($argument in @('metadata','--offline','--locked','--no-deps','--format-version','1')) { $arguments.Add($argument) }
+    if (-not [string]::IsNullOrWhiteSpace([string]$Prechecked.ManifestPath)) {
+        $arguments.Add('--manifest-path')
+        $arguments.Add([string]$Prechecked.ManifestPath)
+    }
+    if ($UseConfigTarget) { $arguments.Add('--config'); $arguments.Add('build.target-dir=' + (ConvertTo-Json -Compress $TargetRoot)) }
+    return ,([string[]]$arguments.ToArray())
 }
 
 function Get-PackagePolicyKey([string]$Root) {
@@ -680,6 +733,27 @@ function Assert-CargoInvocationPolicy([string[]]$Arguments, [string]$Root) {
         if ($signature -ceq $profile) { return $true }
     }
     throw "Cargo invocation does not match a versioned profile for lot root '$policyKey'; Cargo not launched. Arguments: $signature"
+}
+
+function Assert-CargoManifestSelectionPolicy([string[]]$Arguments, [string]$Root, [bool]$InvocationAuthorized) {
+    $selectedManifest = Get-CargoManifestArgument $Arguments
+    if ([string]::IsNullOrWhiteSpace($selectedManifest)) { return }
+    $policyKey = Get-PackagePolicyKey $Root
+    if (-not $script:standaloneManifestPolicies.ContainsKey($policyKey)) {
+        throw "Standalone manifest selection is not registered for lot root '$policyKey'; Cargo not launched."
+    }
+    $manifestPolicy = $script:standaloneManifestPolicies[$policyKey]
+    $manifestIndex = [Array]::IndexOf([string[]]$Arguments,'--manifest-path')
+    if ($manifestIndex -lt 0 -or ($manifestIndex + 1) -ge $Arguments.Count -or $Arguments[$manifestIndex + 1] -cne $manifestPolicy.Manifest) {
+        throw "Standalone manifest path is not the exact registered relative path for lot '$policyKey'; Cargo not launched."
+    }
+    $scope = Get-CargoPackageScope $Arguments
+    if ($scope.Workspace -or $scope.Packages.Count -ne 1 -or $scope.Packages[0] -cne $manifestPolicy.Package) {
+        throw "Standalone manifest policy '$policyKey' requires only package '$($manifestPolicy.Package)' and forbids --workspace; Cargo not launched."
+    }
+    if (-not $InvocationAuthorized) {
+        throw "Standalone manifest invocation is not an exact versioned profile for lot '$policyKey'; Cargo not launched."
+    }
 }
 
 function Assert-DualCpuRebaselineInvocation(
@@ -1280,7 +1354,10 @@ function Assert-CargoPackagePolicy([string[]]$Arguments, [string]$Root) {
         throw "No versioned package policy is registered for lot root '$policyKey'; Cargo not launched."
     }
     if ($scope.Workspace) {
-        throw "--workspace is not allowed for package policy '$policyKey'; Cargo not launched."
+        if ($policyKey -cne 'target/parakeet-tests/ui-transcriber-impl' -or $scope.Packages.Count -gt 0) {
+            throw "--workspace is not allowed for package policy '$policyKey'; Cargo not launched."
+        }
+        return [pscustomobject]@{ Key=$policyKey; Packages=@($script:packageSetPolicies[$policyKey]); Workspace=$true }
     }
     if ($scope.Packages.Count -eq 0) {
         throw "Package policy '$policyKey' requires an explicit -p selection; Cargo not launched."
@@ -1289,21 +1366,70 @@ function Assert-CargoPackagePolicy([string[]]$Arguments, [string]$Root) {
     $unexpected = @($scope.Packages | Where-Object { $_ -cnotin $expected })
     $missing = @($expected | Where-Object { $_ -cnotin $scope.Packages })
     $duplicates = @($scope.Packages | Group-Object | Where-Object Count -gt 1 | ForEach-Object Name)
-    if ($unexpected.Count -gt 0 -or $missing.Count -gt 0 -or $duplicates.Count -gt 0) {
+    $requiresExactSelection = $policyKey -cne 'target/parakeet-tests/ui-transcriber-impl'
+    if ($unexpected.Count -gt 0 -or ($requiresExactSelection -and $missing.Count -gt 0) -or $duplicates.Count -gt 0) {
         $details = [Collections.Generic.List[string]]::new()
         if ($unexpected.Count -gt 0) { $details.Add('unexpected=' + [string]::Join(',', [string[]]$unexpected)) }
-        if ($missing.Count -gt 0) { $details.Add('missing=' + [string]::Join(',', [string[]]$missing)) }
+        if ($requiresExactSelection -and $missing.Count -gt 0) { $details.Add('missing=' + [string]::Join(',', [string[]]$missing)) }
         if ($duplicates.Count -gt 0) { $details.Add('duplicate=' + [string]::Join(',', [string[]]$duplicates)) }
         throw "Cargo package selection differs from versioned lot policy '$policyKey' ($([string]::Join('; ', [string[]]$details))); Cargo not launched."
     }
-    return [pscustomobject]@{ Key=$policyKey; Packages=$expected }
+    return [pscustomobject]@{ Key=$policyKey; Packages=@($scope.Packages); Workspace=$false }
 }
 
-function Invoke-GuardedCargoPreflight([string[]]$CommandTokens, [string]$Root, [scriptblock]$CargoMetadataAction) {
-    $prechecked = Test-CargoArguments $CommandTokens @() -SkipMemberValidation
-    [void](Assert-CargoInvocationPolicy $prechecked.Args $Root)
+function Assert-ResolvedWorkspacePackageSet([string[]]$Arguments, [string]$Root, $Metadata) {
+    $scope = Get-CargoPackageScope $Arguments
+    $policyKey = Get-PackagePolicyKey $Root
+    $selectedManifest = Get-CargoManifestArgument $Arguments
+    if (-not [string]::IsNullOrWhiteSpace($selectedManifest)) {
+        if (-not $script:standaloneManifestPolicies.ContainsKey($policyKey)) {
+            throw "No standalone manifest policy is registered for lot '$policyKey'; Cargo not launched."
+        }
+        $manifestPolicy = $script:standaloneManifestPolicies[$policyKey]
+        $expectedManifest = Get-FullPath (Join-Path $repo $manifestPolicy.Manifest)
+        $expectedWorkspaceRoot = Get-FullPath (Split-Path -Parent $expectedManifest)
+        if ((Get-FullPath $selectedManifest) -ine $expectedManifest) {
+            throw "Selected manifest is not the registered standalone manifest for lot '$policyKey'; Cargo not launched."
+        }
+        if ($scope.Workspace -or $scope.Packages.Count -ne 1 -or $scope.Packages[0] -cne $manifestPolicy.Package) {
+            throw "Standalone manifest policy '$policyKey' requires only package '$($manifestPolicy.Package)' and forbids --workspace; Cargo not launched."
+        }
+        $expectedMembers = @([string]$manifestPolicy.Package)
+        $resolvedMembers = @($Metadata.Members | Sort-Object -CaseSensitive)
+        $expectedSignature = ConvertTo-Json -InputObject ([string[]]$expectedMembers) -Compress
+        $resolvedSignature = ConvertTo-Json -InputObject ([string[]]$resolvedMembers) -Compress
+        if ($expectedSignature -cne $resolvedSignature) {
+            throw "Resolved standalone manifest members differ from policy '$policyKey'; Cargo not launched. expected=$expectedSignature resolved=$resolvedSignature"
+        }
+        if ([string]::IsNullOrWhiteSpace([string]$Metadata.WorkspaceRoot) -or (Get-FullPath ([string]$Metadata.WorkspaceRoot)) -ine $expectedWorkspaceRoot) {
+            throw "Resolved standalone workspace root differs from policy '$policyKey'; Cargo not launched."
+        }
+        $resolvedManifestPaths = @($Metadata.ManifestPaths)
+        if ($resolvedManifestPaths.Count -ne 1 -or (Get-FullPath ([string]$resolvedManifestPaths[0])) -ine $expectedManifest) {
+            throw "Resolved standalone manifest path differs from policy '$policyKey'; Cargo not launched."
+        }
+        return
+    }
+    if (-not $scope.Workspace) { return }
+    if (-not $script:packageSetPolicies.ContainsKey($policyKey)) {
+        throw "No exact workspace package set is registered for lot '$policyKey'; Cargo not launched."
+    }
+    $expected = @($script:packageSetPolicies[$policyKey] | Sort-Object -CaseSensitive)
+    $resolved = @($Metadata.Members | Sort-Object -CaseSensitive)
+    $expectedSignature = ConvertTo-Json -InputObject ([string[]]$expected) -Compress
+    $resolvedSignature = ConvertTo-Json -InputObject ([string[]]$resolved) -Compress
+    if ($expectedSignature -cne $resolvedSignature) {
+        throw "Resolved workspace members differ from exact package policy '$policyKey'; Cargo not launched. expected=$expectedSignature resolved=$resolvedSignature"
+    }
+}
+
+function Invoke-GuardedCargoPreflight([string[]]$CommandTokens, [string]$Root, [scriptblock]$CargoMetadataAction, [switch]$SkipManifestExistenceValidation) {
+    $prechecked = Test-CargoArguments $CommandTokens @() -SkipMemberValidation -SkipManifestExistenceValidation:$SkipManifestExistenceValidation
+    $invocationAuthorized = [bool](Assert-CargoInvocationPolicy $prechecked.Args $Root)
+    Assert-CargoManifestSelectionPolicy $prechecked.Args $Root $invocationAuthorized
     [void](Assert-CargoPackagePolicy $prechecked.Args $Root)
     $metadata = & $CargoMetadataAction $prechecked
+    Assert-ResolvedWorkspacePackageSet $prechecked.Args $Root $metadata
     return [pscustomobject]@{ Prechecked=$prechecked; Metadata=$metadata }
 }
 
@@ -1674,6 +1800,9 @@ function Invoke-StructuralClippySelfTests {
     $publicFunction = Get-StructuralClippyKey ((New-StructuralClippyFixture 'clippy::too_many_lines' 'crates/fixture/src/lib.rs' 'pub fn a(value: usize) {' 60 | ConvertFrom-Json)) $repo
     if ($restrictedFunction -cne $publicFunction -or -not $restrictedFunction.EndsWith('|fn a',[StringComparison]::Ordinal)) { throw 'Structural Clippy SelfTest did not normalize visibility for the same function name.' }
     $positive++
+    $normalizedManifestPath = Get-StructuralClippyKey ((New-StructuralClippyFixture 'clippy::too_many_lines' 'crates/whisper-adapters/../../scripts/recette-build.rs' $baseSignature 10 | ConvertFrom-Json)) $repo
+    if ($normalizedManifestPath.IndexOf('|scripts/recette-build.rs|',[StringComparison]::Ordinal) -lt 0) { throw 'Structural Clippy SelfTest did not canonicalize a manifest-relative source path.' }
+    $positive++
     $traversingInRoot = New-StructuralClippyFixture 'clippy::cognitive_complexity' 'crates/whisper-adapters/../../scripts/recette-build.rs' 'fn main() {' 1 | ConvertFrom-Json
     $traversingInRootKey = Get-StructuralClippyKey $traversingInRoot $repo
     if ($traversingInRootKey -cne 'clippy::cognitive_complexity|fixture-package|scripts/recette-build.rs|fn main') {
@@ -1701,6 +1830,11 @@ function Invoke-StructuralClippySelfTests {
     $rejected = $false
     try { [void](Compare-StructuralClippy ($missingSpan | ConvertTo-Json -Depth 8 -Compress) $baseline $repo) } catch { $rejected = $_.Exception.Message.Contains('no primary source text') }
     if (-not $rejected) { throw 'Structural Clippy SelfTest accepted a primary span without text.' }
+    $negative++
+    $outsideWorktree = New-StructuralClippyFixture 'clippy::too_many_lines' '../../outside.rs' $baseSignature 10 | ConvertFrom-Json
+    $rejected = $false
+    try { [void](Get-StructuralClippyKey $outsideWorktree $repo) } catch { $rejected = $_.Exception.Message.Contains('outside the worktree') }
+    if (-not $rejected) { throw 'Structural Clippy SelfTest accepted a source path outside the worktree.' }
     $negative++
     $rejected = $false
     try { [void](Read-StructuralClippyBaseline (Join-Path $runRoot ('missing-baseline-' + [guid]::NewGuid().ToString('N') + '.tsv'))) } catch { $rejected = $_.Exception.Message.Contains('baseline is missing') }
@@ -1879,8 +2013,94 @@ function Invoke-PackagePolicySelfTests {
     }
     if ($script:packagePolicyCallbackCalls -ne $beforeRejections) { throw 'Package policy rejection SelfTest reached the Cargo metadata boundary.' }
     if ($script:cargoProcessLaunchCount -ne $before) { throw 'Package policy rejection SelfTest launched a Cargo process.' }
-    "PACKAGE_POLICY_SELFTEST cargo_processes=$($script:cargoProcessLaunchCount - $before)"
-    return [pscustomobject]@{ Positive=$positive; Negative=$negative }
+    $uiPolicyRoot = Join-Path $repo 'target/parakeet-tests/ui-transcriber-impl'
+    $uiExpected = @('whisper-core','whisper-adapters','whisper-desktop','whisper-bootstrap','whisper-worker-common','whisper-worker-cpu','whisper-worker-parakeet-cpu','whisper-worker-gpu')
+    $script:uiResolvedMembers = $uiExpected
+    $script:uiPolicyCallbackCalls = 0
+    $uiMetadataProbe = { param($checked) $script:uiPolicyCallbackCalls++; return [pscustomobject]@{ Args=$checked.Args; Members=@($script:uiResolvedMembers) } }
+    $uiBuildArgs = Test-CargoArguments @('build','-p','whisper-desktop') $uiExpected
+    $uiBuild = Invoke-GuardedCargoPreflight $uiBuildArgs.Args $uiPolicyRoot $uiMetadataProbe
+    if ($script:uiPolicyCallbackCalls -ne 1 -or $uiBuild.Prechecked.Args -notcontains 'whisper-desktop') { throw 'UI build SelfTest did not admit the desktop package through metadata preflight.' }
+    foreach ($uiCommand in $uiTranscriberCommandMatrix) {
+        $checked = Test-CargoArguments $uiCommand $uiExpected
+        [void](Invoke-GuardedCargoPreflight $checked.Args $uiPolicyRoot $uiMetadataProbe)
+    }
+    $uiBuildPositive = 1 + $uiTranscriberCommandMatrix.Count
+    $uiBuildNegative = 0
+    foreach ($invalidUiArgs in @(
+        @('build','-p','whisper-desktop','--release'),
+        @('build','-p','whisper-desktop','--features','personal-install','--release'),
+        @('build','-p','whisper-desktop','--features','personal-install,recette-hooks'),
+        @('build','-p','whisper-core','--features','personal-install'),
+        @('build','-p','whisper-core'),
+        @('clippy','--workspace')
+    )) {
+        $rejected = $false
+        try {
+            $invalidChecked = Test-CargoArguments $invalidUiArgs $uiExpected
+            [void](Invoke-GuardedCargoPreflight $invalidChecked.Args $uiPolicyRoot $uiMetadataProbe)
+        } catch { $rejected = $_.Exception.Message.Contains('versioned profile') -and $_.Exception.Message.Contains('Cargo not launched') }
+        if (-not $rejected) { throw "UI invocation SelfTest accepted an unapproved profile: $($invalidUiArgs -join ' ')" }
+        $uiBuildNegative++
+    }
+    $script:uiDropMetadataCallbackCalls = 0
+    $script:uiDropExpectedManifest = Get-FullPath (Join-Path $repo 'spikes/ui-drop-harness/Cargo.toml')
+    $script:uiDropExpectedWorkspaceRoot = Get-FullPath (Split-Path -Parent $script:uiDropExpectedManifest)
+    $uiDropArgs = @('build','--manifest-path','spikes/ui-drop-harness/Cargo.toml','-p','ui-drop-harness')
+    $uiDropMetadataProbe = {
+        param($checked)
+        $script:uiDropMetadataCallbackCalls++
+        $script:uiDropMetadataArgs = Get-GuardedMetadataArguments $checked $script:targetRoot $script:useConfigTarget
+        return [pscustomobject]@{
+            Members=@('ui-drop-harness')
+            ManifestPaths=@($script:uiDropExpectedManifest)
+            WorkspaceRoot=$script:uiDropExpectedWorkspaceRoot
+        }
+    }
+    $uiDropPreflight = Invoke-GuardedCargoPreflight $uiDropArgs $uiPolicyRoot $uiDropMetadataProbe -SkipManifestExistenceValidation
+    if ($script:uiDropMetadataCallbackCalls -ne 1) { throw 'Standalone manifest policy SelfTest did not perform exactly one metadata preflight.' }
+    if ($uiDropPreflight.Prechecked.ManifestPath -ine $script:uiDropExpectedManifest) { throw 'Standalone manifest policy SelfTest did not canonicalize the selected manifest.' }
+    if ($script:uiDropMetadataArgs -notcontains '--manifest-path' -or $script:uiDropMetadataArgs -notcontains $script:uiDropExpectedManifest) { throw 'Standalone manifest metadata SelfTest did not query the registered manifest.' }
+    $uiDropPositive = 1
+    $uiDropNegative = 0
+    $uiDropBeforeRejects = $script:uiDropMetadataCallbackCalls
+    $uiDropBeforeCargo = $script:cargoProcessLaunchCount
+    $invalidUiDropProfiles = @(
+        @('build','--manifest-path','spikes/ui-drop-harness/../ui-drop-harness/Cargo.toml','-p','ui-drop-harness'),
+        @('build','--manifest-path','..\Cargo.toml','-p','ui-drop-harness'),
+        @('build','--manifest-path','crates/whisper-desktop/Cargo.toml','-p','ui-drop-harness'),
+        @('build','--manifest-path','spikes/ui-drop-harness/Cargo.toml','-p','other-package'),
+        @('build','--manifest-path','spikes/ui-drop-harness/Cargo.toml','-p','ui-drop-harness','-p','whisper-desktop'),
+        @('build','--manifest-path','spikes/ui-drop-harness/Cargo.toml','--workspace'),
+        @('build','--manifest-path','spikes/ui-drop-harness/Cargo.toml','-p','ui-drop-harness','--release'),
+        @('build','--manifest-path','spikes/ui-drop-harness/Cargo.toml','-p','ui-drop-harness','--features','extra'),
+        @('check','--manifest-path','spikes/ui-drop-harness/Cargo.toml','-p','ui-drop-harness')
+    )
+    foreach ($invalidProfile in $invalidUiDropProfiles) {
+        $rejected = $false
+        try { [void](Invoke-GuardedCargoPreflight $invalidProfile $uiPolicyRoot $uiDropMetadataProbe -SkipManifestExistenceValidation) }
+        catch { $rejected = $true }
+        if (-not $rejected) { throw "Standalone manifest SelfTest accepted an unregistered profile: $($invalidProfile -join ' ')" }
+        if ($script:uiDropMetadataCallbackCalls -ne $uiDropBeforeRejects) { throw 'Rejected standalone manifest profile reached the metadata callback.' }
+        if ($script:cargoProcessLaunchCount -ne $uiDropBeforeCargo) { throw 'Rejected standalone manifest profile launched Cargo.' }
+        $uiDropNegative++
+    }
+    foreach ($invalidMetadata in @(
+        [pscustomobject]@{ Members=@('ui-drop-harness','other-package'); ManifestPaths=@($script:uiDropExpectedManifest); WorkspaceRoot=$script:uiDropExpectedWorkspaceRoot },
+        [pscustomobject]@{ Members=@('ui-drop-harness'); ManifestPaths=@((Join-Path $repo 'crates/whisper-desktop/Cargo.toml')); WorkspaceRoot=$script:uiDropExpectedWorkspaceRoot },
+        [pscustomobject]@{ Members=@('ui-drop-harness'); ManifestPaths=@($script:uiDropExpectedManifest); WorkspaceRoot=$repo }
+    )) {
+        $resolvedMetadataRejected = $false
+        try { [void](Invoke-GuardedCargoPreflight $uiDropArgs $uiPolicyRoot { param($checked) return $invalidMetadata } -SkipManifestExistenceValidation) }
+        catch { $resolvedMetadataRejected = $_.Exception.Message.Contains('Cargo not launched') }
+        if (-not $resolvedMetadataRejected) { throw 'Standalone manifest SelfTest accepted mismatched resolved workspace metadata.' }
+        if ($script:cargoProcessLaunchCount -ne $uiDropBeforeCargo) { throw 'Standalone metadata rejection launched Cargo.' }
+        $uiDropNegative++
+    }
+    if ($script:cargoProcessLaunchCount -ne $before) { throw 'Package policy SelfTest launched Cargo.' }
+    "UI_BUILD_POLICY_SELFTEST cargo_processes=$($script:cargoProcessLaunchCount - $before)"
+    "UI_STANDALONE_MANIFEST_SELFTEST metadata_callbacks=$($script:uiDropMetadataCallbackCalls) cargo_processes=$($script:cargoProcessLaunchCount - $before)"
+    return [pscustomobject]@{ Positive=$positive + $uiBuildPositive + $uiDropPositive; Negative=$negative + $uiBuildNegative + $uiDropNegative }
 }
 
 function Invoke-CargoInvocationPolicySelfTests {
@@ -2665,13 +2885,19 @@ if ($CargoArgs.Count -gt 0 -and $CargoArgs[0] -ceq 'fetch') {
     $preflight = Invoke-GuardedCargoPreflight $CargoArgs $lotRoot {
         param($prechecked)
         Assert-OfflineCache $cargoHome
-        $metadataArgs = @('metadata','--offline','--locked','--no-deps','--format-version','1')
-        if ($script:useConfigTarget) { $metadataArgs += @('--config',('build.target-dir=' + (ConvertTo-Json -Compress $script:targetRoot))) }
+        $metadataArgs = Get-GuardedMetadataArguments $prechecked $script:targetRoot $script:useConfigTarget
         $metadataRun = Invoke-CargoCaptured $metadataArgs 'workspace-metadata'
         if ($metadataRun.ExitCode -ne 0) { throw "Guarded cargo metadata failed: $($metadataRun.ExitCode). If dependencies are missing, run guarded cargo fetch --locked." }
         $metadata = $metadataRun.Stdout | ConvertFrom-Json
         if ((Get-FullPath $metadata.target_directory) -ine (Get-FullPath $script:targetRoot)) { throw "Cargo metadata target_directory mismatch: $($metadata.target_directory)" }
-        return [pscustomobject]@{ Run=$metadataRun; Members=@($metadata.packages | ForEach-Object name) }
+        $workspaceIds = @($metadata.workspace_members)
+        $workspacePackages = @($metadata.packages | Where-Object { $_.id -cin $workspaceIds })
+        return [pscustomobject]@{
+            Run=$metadataRun
+            Members=@($workspacePackages | ForEach-Object name)
+            ManifestPaths=@($workspacePackages | ForEach-Object manifest_path)
+            WorkspaceRoot=[string]$metadata.workspace_root
+        }
     }
     $metadataRun = $preflight.Metadata.Run
     $members = $preflight.Metadata.Members

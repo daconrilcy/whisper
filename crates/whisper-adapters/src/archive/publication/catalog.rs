@@ -84,6 +84,31 @@ fn corrupt_entry_is_foreign(
         && manifest.source_sha256 == record.source_sha256
 }
 impl ArchiveStore {
+    pub(crate) fn compact_cascade_publication(
+        root: &Path,
+        job_id: JobId,
+        generation: Generation,
+        source_sha256: &str,
+    ) -> Result<(), String> {
+        let _lock = Self::lock_publications(root)?;
+        Self::compact_cascade_publication_locked(root, job_id, generation, source_sha256)
+    }
+
+    pub(crate) fn compact_cascade_publication_locked(
+        root: &Path,
+        job_id: JobId,
+        generation: Generation,
+        source_sha256: &str,
+    ) -> Result<(), String> {
+        let mut index = load_or_migrate_publication_index(root)?;
+        index.records.retain(|record| {
+            record.job_id != job_id
+                || record.generation != generation
+                || !record.source_sha256.eq_ignore_ascii_case(source_sha256)
+        });
+        write_publication_index(root, &index)
+    }
+
     pub fn lock_publications(root: &Path) -> Result<PublicationLock, String> {
         fs::create_dir_all(root.join(".whisper-publications"))
             .map_err(|error| format!("StorageUnavailable: publication directory: {error}"))?;
@@ -993,90 +1018,119 @@ pub(in crate::archive) fn reconcile_replaced_exports(
         {
             continue;
         }
-        let generation = generation_path(root, record.job_id, record.generation);
-        let manifest: CompleteRecord =
-            serde_json::from_slice(&fs::read(generation.join("manifest.json")).map_err(
-                |error| format!("StorageCorrupt: replaced export manifest is unavailable: {error}"),
-            )?)
-            .map_err(|error| format!("StorageCorrupt: replaced export manifest: {error}"))?;
-        if manifest.job_id != record.job_id || manifest.generation != record.generation {
-            return Err("StorageCorrupt: replaced export manifest identity mismatch".into());
-        }
-        if manifest.source_sha256 != record.source_sha256 {
-            return Err("StorageCorrupt: replaced export source identity mismatch".into());
-        }
-        verify_artifact(&generation, &manifest.text)?;
-        verify_artifact(&generation, &manifest.srt)?;
-        let ownership_path = installed_export_ownership_path(&generation);
-        let Ok(ownership_bytes) = fs::read(&ownership_path) else {
-            // Legacy exports without an app-written provenance record remain
-            // visible. Their content alone cannot establish ownership.
+        reconcile_replaced_export(root, index, record, name, &backup)?;
+    }
+    Ok(())
+}
+
+fn reconcile_replaced_export(
+    root: &Path,
+    index: &PublicationIndex,
+    record: &PublicationRecord,
+    name: &str,
+    backup: &Path,
+) -> Result<(), String> {
+    let generation = generation_path(root, record.job_id, record.generation);
+    let Some((manifest, ownership)) =
+        verified_replaced_export(root, index, record, name, &generation)?
+    else {
+        return Ok(());
+    };
+    fs::create_dir_all(backup)
+        .map_err(|error| format!("StorageUnavailable: replaced export backup: {error}"))?;
+    let suffix = format!("{:032x}-{}", record.job_id.0, record.generation.get());
+    for (extension, artifact) in [("txt", &manifest.text), ("srt", &manifest.srt)] {
+        let source = root.join("exports").join(format!("{name}.{extension}"));
+        if !source.exists() {
             continue;
-        };
-        let ownership: InstalledExportOwnership = serde_json::from_slice(&ownership_bytes)
-            .map_err(|error| format!("StorageCorrupt: export ownership record: {error}"))?;
-        if !matches!(ownership.version, 1..=3)
-            || ownership.job_id != record.job_id
-            || ownership.generation != record.generation
-            || ownership.source_sha256 != record.source_sha256
-            || ownership.export_basename != *name
-            || ownership.text_sha256 != manifest.text.sha256
-            || ownership.srt_sha256 != manifest.srt.sha256
-        {
-            return Err("StorageCorrupt: replaced export provenance mismatch".into());
         }
-        fs::create_dir_all(&backup)
-            .map_err(|error| format!("StorageUnavailable: replaced export backup: {error}"))?;
-        let suffix = format!("{:032x}-{}", record.job_id.0, record.generation.get());
-        for (ext, artifact) in [("txt", &manifest.text), ("srt", &manifest.srt)] {
-            let source = root.join("exports").join(format!("{name}.{ext}"));
-            if !source.exists() {
-                continue;
-            }
-            let expected_owned_hash = if ext == "txt" {
-                &ownership.text_sha256
-            } else {
-                &ownership.srt_sha256
-            };
-            let identity_matches = match (ownership.version, ext) {
-                (1, _) => same_file::is_same_file(
-                    &source,
-                    generation.join(format!("export.{ext}.pending")),
-                )
-                .unwrap_or(false),
-                (2, "txt") => {
-                    ownership.text_file_identity.as_deref()
-                        == Some(persisted_file_identity(&source)?.as_str())
-                }
-                (2, "srt") => {
-                    ownership.srt_file_identity.as_deref()
-                        == Some(persisted_file_identity(&source)?.as_str())
-                }
-                (3, "txt") => {
-                    ownership.text_file_identity.as_deref()
-                        == Some(persisted_file_identity(&source)?.as_str())
-                }
-                (3, "srt") => {
-                    ownership.srt_file_identity.as_deref()
-                        == Some(persisted_file_identity(&source)?.as_str())
-                }
-                _ => false,
-            };
-            if hex(&sha256_file(&source)?) != artifact.sha256
-                || &artifact.sha256 != expected_owned_hash
-                || !identity_matches
-            {
-                // Another file may now occupy this visible name. Never move it as if
-                // it belonged to the replaced generation.
-                continue;
-            }
-            let target = backup.join(format!("{name}-{suffix}.{ext}"));
-            if target.exists() {
-                continue;
-            }
+        let expected_owned_hash = if extension == "txt" {
+            &ownership.text_sha256
+        } else {
+            &ownership.srt_sha256
+        };
+        if hex(&sha256_file(&source)?) != artifact.sha256
+            || &artifact.sha256 != expected_owned_hash
+            || !replaced_export_identity_matches(&source, &generation, &ownership, extension)?
+        {
+            continue;
+        }
+        let target = backup.join(format!("{name}-{suffix}.{extension}"));
+        if !target.exists() {
             fs::rename(source, target)
                 .map_err(|error| format!("StorageUnavailable: archive replaced export: {error}"))?;
         }
     }
     Ok(())
+}
+
+fn verified_replaced_export(
+    root: &Path,
+    index: &PublicationIndex,
+    record: &PublicationRecord,
+    name: &str,
+    generation: &Path,
+) -> Result<Option<(CompleteRecord, InstalledExportOwnership)>, String> {
+    let manifest_bytes = match fs::read(generation.join("manifest.json")) {
+        Ok(bytes) => bytes,
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && super::super::cleanup::proves_removed_inactive_manifest(root, index, record) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(format!(
+                "StorageCorrupt: replaced export manifest is unavailable: {error}"
+            ));
+        }
+    };
+    let manifest: CompleteRecord = serde_json::from_slice(&manifest_bytes)
+        .map_err(|error| format!("StorageCorrupt: replaced export manifest: {error}"))?;
+    if manifest.job_id != record.job_id || manifest.generation != record.generation {
+        return Err("StorageCorrupt: replaced export manifest identity mismatch".into());
+    }
+    if manifest.source_sha256 != record.source_sha256 {
+        return Err("StorageCorrupt: replaced export source identity mismatch".into());
+    }
+    verify_artifact(generation, &manifest.text)?;
+    verify_artifact(generation, &manifest.srt)?;
+    let ownership_bytes = match fs::read(installed_export_ownership_path(generation)) {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok(None),
+    };
+    let ownership: InstalledExportOwnership = serde_json::from_slice(&ownership_bytes)
+        .map_err(|error| format!("StorageCorrupt: export ownership record: {error}"))?;
+    if !matches!(ownership.version, 1..=3)
+        || ownership.job_id != record.job_id
+        || ownership.generation != record.generation
+        || ownership.source_sha256 != record.source_sha256
+        || ownership.export_basename != name
+        || ownership.text_sha256 != manifest.text.sha256
+        || ownership.srt_sha256 != manifest.srt.sha256
+    {
+        return Err("StorageCorrupt: replaced export provenance mismatch".into());
+    }
+    Ok(Some((manifest, ownership)))
+}
+
+fn replaced_export_identity_matches(
+    source: &Path,
+    generation: &Path,
+    ownership: &InstalledExportOwnership,
+    extension: &str,
+) -> Result<bool, String> {
+    let matches = match (ownership.version, extension) {
+        (1, _) => {
+            return Ok(same_file::is_same_file(
+                source,
+                generation.join(format!("export.{extension}.pending")),
+            )
+            .unwrap_or(false));
+        }
+        (2 | 3, "txt") => ownership.text_file_identity.as_deref(),
+        (2 | 3, "srt") => ownership.srt_file_identity.as_deref(),
+        _ => None,
+    };
+    Ok(matches == Some(persisted_file_identity(source)?.as_str()))
 }

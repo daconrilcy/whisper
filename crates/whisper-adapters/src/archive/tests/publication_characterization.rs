@@ -164,7 +164,7 @@ fn archive_characterization_missing_truncated_and_divergent_manifest_are_refused
     let manifest = fs::read(&manifest_path).unwrap();
     fs::write(directory.join("CURRENT"), b"manifest.json\n").unwrap();
     let job_folder = format!("{:032x}", job.0);
-    let scan = || scan_generation(&directory, &job_folder, "1");
+    let scan = || scan_generation(&directory, &job_folder, "1", false);
     fs::remove_file(&manifest_path).unwrap();
     assert!(scan().is_err());
     fs::write(&manifest_path, b"{\"version\":").unwrap();

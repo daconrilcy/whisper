@@ -260,7 +260,7 @@ foreach ($records in @((,$pair[0]),(,$pair[1]),@($pair[0],$pair[1],$pair[0],$pai
 if ($HistoricalRecords) {
     $historicalWitnesses=[Collections.Generic.HashSet[long]]::new()
     $historicalGuard=Get-Content (Join-Path (Split-Path $HistoricalRecords) 'guard-result.json') -Raw | ConvertFrom-Json
-    $historicalProtected=[string[]]@((Join-Path $repo '.git'),(Join-Path $env:LOCALAPPDATA 'Whisper'),'C:\wb\preserved\poll-preserved','C:\wb\preserved\pile-preserved')
+    $historicalProtected=[string[]]@((Join-Path $repo '.git'),(Join-Path $env:LOCALAPPDATA 'Whisper'),'C:\dev\whisper\local\wb\preserved\poll-preserved','C:\dev\whisper\local\wb\preserved\pile-preserved')
     foreach ($line in [IO.File]::ReadLines($HistoricalRecords)) {
         $json=[Text.Json.JsonDocument]::Parse($line)
         $drain=$json.RootElement.GetProperty('Drain').GetInt64(); $json.Dispose()

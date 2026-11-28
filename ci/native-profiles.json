@@ -23,8 +23,8 @@
     "whisper-worker-parakeet-cpu/parakeet-personal"
   ],
   "nativeBuildProfiles": [
-    {"id":"NativeDllCpu","variant":"cpu","script":"ci/build-native.ps1","cache":"native/cache","outputs":"target/native-build","timeoutSeconds":3600,"workspace":"C:/wb/native/cpu"},
-    {"id":"NativeDllGpu","variant":"gpu","script":"ci/build-native.ps1","cache":"native/cache","outputs":"target/native-build","timeoutSeconds":3600,"workspace":"C:/wb/native/gpu"}
+    {"id":"NativeDllCpu","variant":"cpu","script":"ci/build-native.ps1","cache":"native/cache","outputs":"target/native-build","timeoutSeconds":3600,"workspace":"C:/dev/whisper/local/wb/native/cpu"},
+    {"id":"NativeDllGpu","variant":"gpu","script":"ci/build-native.ps1","cache":"native/cache","outputs":"target/native-build","timeoutSeconds":3600,"workspace":"C:/dev/whisper/local/wb/native/gpu"}
   ],
   "profiles": [
 {
